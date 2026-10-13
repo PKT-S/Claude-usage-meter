@@ -1,0 +1,28 @@
+export type Meter = {
+  model: string | null
+  contextTokens: number | null
+  contextWindow: number | null
+  contextPercent: number | null
+  costUsd: number | null
+  isSubscription: boolean
+  lastResponseAt: number | null
+  lastTurn: {
+    input: number
+    cacheRead: number
+    cacheWrite: number
+    output: number
+  } | null
+}
+
+export type McpUsage = {
+  /** Connected MCP servers, by the name their tools carry (`claude_ai_Gmail`). */
+  servers: string[]
+  /** MCP tool calls made this session, per server. */
+  calls: Record<string, number>
+}
+
+declare module 'claude-code' {
+  interface PluginState {
+    'usage-meter': { meter: Meter; now: number; mcp: McpUsage }
+  }
+}

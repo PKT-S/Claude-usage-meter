@@ -1,0 +1,314 @@
+import { atom, read, update } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
+
+import type { McpUsage, Meter } from '../types'
+
+const EMPTY: Meter = {
+  model: null,
+  contextTokens: null,
+  contextWindow: null,
+  contextPercent: null,
+  costUsd: null,
+  isSubscription: false,
+  lastResponseAt: null,
+  lastTurn: null,
+}
+
+const meter = atom({ plugin: 'usage-meter', key: 'meter' } as const, EMPTY)
+const now = atom({ plugin: 'usage-meter', key: 'now' } as const, 0)
+const NO_MCP: McpUsage = { servers: [], calls: {} }
+const mcp = atom({ plugin: 'usage-meter', key: 'mcp' } as const, NO_MCP)
+
+const MINUTE = 60_000
+
+function formatTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`
+  if (n >= 10_000) return `${Math.round(n / 1000)}k`
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`
+  return String(n)
+}
+
+/** `mcp__claude_ai_Gmail__create_draft` -> `claude_ai_Gmail` */
+function mcpServerOf(tool: string): string | null {
+  const match = /^mcp__(.+?)__/.exec(tool)
+  return match?.[1] ?? null
+}
+
+/** `claude_ai_Claude_Docs` -> `Claude Docs`, `claude-in-chrome` stays. */
+function serverLabel(server: string): string {
+  return server.replace(/^claude_ai_/, '').replace(/_/g, ' ')
+}
+
+async function refreshServers($: EngineInterface): Promise<void> {
+  const tools = await $.tool.list()
+  const servers = [...new Set(tools.filter(t => t.mcp).map(t => mcpServerOf(t.name)))]
+    .filter((s): s is string => s !== null)
+    .sort()
+  await update($, mcp, u => ({
+    ...u,
+    servers: [...new Set([...servers, ...Object.keys(u.calls)])].sort(),
+  }))
+}
+
+function formatCountdown(ms: number): string {
+  const total = Math.max(0, Math.ceil(ms / 1000))
+  const minutes = Math.floor(total / 60)
+  const seconds = String(total % 60).padStart(2, '0')
+  return `${minutes}:${seconds}`
+}
+
+function bar(percent: number, cells = 10): string {
+  const filled = Math.min(cells, Math.round((percent / 100) * cells))
+  return '█'.repeat(filled) + '░'.repeat(cells - filled)
+}
+
+function contextColor(percent: number): string {
+  if (percent >= 80) return 'error'
+  if (percent >= 60) return 'warning'
+  return 'success'
+}
+
+function costColor(usd: number): string {
+  if (usd >= 5) return 'error'
+  if (usd >= 1) return 'warning'
+  return 'success'
+}
+
+function hitColor(percent: number): string {
+  if (percent >= 70) return 'success'
+  if (percent >= 30) return 'warning'
+  return 'error'
+}
+
+export const register: Register = (on, options) => {
+  const ttlSetting = String(options.cacheTtl ?? 'auto')
+
+  const ttlFor = (m: Meter): number => {
+    if (ttlSetting === '1h') return 60 * MINUTE
+    if (ttlSetting === '5m') return 5 * MINUTE
+    return m.isSubscription ? 60 * MINUTE : 5 * MINUTE
+  }
+
+  on('session.start', async ($, e, next) => {
+    const [usage, model] = await Promise.all([$.session.usage(), $.session.model()])
+    await update($, meter, m => ({
+      ...m,
+      model,
+      contextTokens: usage.context.tokens ?? null,
+      contextWindow: usage.context.window,
+      contextPercent: usage.context.percent ?? null,
+      costUsd: usage.cost?.usd ?? null,
+      isSubscription: usage.rateLimits.length > 0,
+    }))
+    await refreshServers($)
+    const startedAt = await $.clock.now()
+    await update($, now, () => startedAt)
+
+    // Tick the clock only while a cache countdown is running.
+    $.clock.every(1000, async () => {
+      const m = await read($, meter)
+      if (m.lastResponseAt === null) return
+      const t = await $.clock.now()
+      if (t - m.lastResponseAt > ttlFor(m) + 2000) return
+      await update($, now, () => t)
+    })
+
+    return next(e)
+  })
+
+  on('session.measure', async ($, e, next) => {
+    await update($, meter, m => ({
+      ...m,
+      contextTokens: e.context.tokens ?? null,
+      contextWindow: e.context.window,
+      contextPercent: e.context.percent ?? null,
+      costUsd: e.cost?.usd ?? m.costUsd,
+      isSubscription: m.isSubscription || e.rateLimits.length > 0,
+    }))
+    return next(e)
+  })
+
+  on('turn.complete', async ($, e, next) => {
+    if (e.agentId !== undefined) return next(e)
+
+    const [t, model] = await Promise.all([$.clock.now(), $.session.model()])
+    await update($, meter, m => ({
+      ...m,
+      model,
+      lastResponseAt: e.usage ? t : m.lastResponseAt,
+      lastTurn: e.usage
+        ? {
+            input: e.usage.input_tokens,
+            cacheRead: e.usage.cache_read_input_tokens,
+            cacheWrite: e.usage.cache_creation_input_tokens,
+            output: e.usage.output_tokens,
+          }
+        : m.lastTurn,
+    }))
+    await update($, now, () => t)
+    await refreshServers($)
+    return next(e)
+  })
+
+  on('tool.call', async ($, e, next) => {
+    const server = mcpServerOf(e.tool)
+    if (server !== null) {
+      await update($, mcp, u => ({
+        servers: u.servers.includes(server) ? u.servers : [...u.servers, server].sort(),
+        calls: { ...u.calls, [server]: (u.calls[server] ?? 0) + 1 },
+      }))
+    }
+    return next(e)
+  })
+
+  on('session.end', async ($, e, next) => {
+    if (e.reason === 'clear') {
+      await update($, meter, m => ({ ...m, lastResponseAt: null, lastTurn: null }))
+      await update($, mcp, u => ({ ...u, calls: {} }))
+    }
+    return next(e)
+  })
+
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    // Whatever the engine draws in this band (a survey) goes beneath the meter.
+    const below = e.props.hasSurvey ? await next(e) : null
+
+    const m = await read($, meter)
+    const t = await read($, now)
+    const { Box, Text } = $.ui.resolve(e)
+    const sep = <Text dimColor> │ </Text>
+    const label = (text: string) => <Text dimColor>{text}</Text>
+
+    // Model
+    const modelPart = (
+      <Box>
+        <Text color="claude">◆ </Text>
+        <Text color="claude" bold>{m.model ?? '…'}</Text>
+      </Box>
+    )
+
+    // Context window
+    let contextPart
+    if (m.contextWindow === null) {
+      contextPart = label('ctx —')
+    } else if (m.contextPercent === null || m.contextTokens === null) {
+      contextPart = (
+        <Box>
+          {label('ctx ')}
+          <Text color="success">{bar(0)}</Text>
+          <Text color="suggestion"> 0/{formatTokens(m.contextWindow)}</Text>
+        </Box>
+      )
+    } else {
+      const color = contextColor(m.contextPercent)
+      contextPart = (
+        <Box>
+          {label('ctx ')}
+          <Text color={color}>{bar(m.contextPercent)}</Text>
+          <Text color="suggestion"> {formatTokens(m.contextTokens)}</Text>
+          <Text dimColor>/{formatTokens(m.contextWindow)}</Text>
+          <Text color={color} bold> ({m.contextPercent}%)</Text>
+        </Box>
+      )
+    }
+
+    // Cache temperature
+    const ttl = ttlFor(m)
+    const ttlLabel = ttl === 60 * MINUTE ? '1h' : '5m'
+    let cachePart
+    if (e.props.isWorking) {
+      cachePart = (
+        <Box>
+          {label('cache ')}
+          <Text color="planMode" bold>● live</Text>
+        </Box>
+      )
+    } else if (m.lastResponseAt === null) {
+      cachePart = label(`cache ○ empty (${ttlLabel})`)
+    } else {
+      const left = m.lastResponseAt + ttl - t
+      const [color, state] =
+        left <= 0 ? ['error', '❄ cold'] : left > ttl / 2 ? ['success', '● hot'] : ['warning', '◐ warm']
+      cachePart = (
+        <Box>
+          {label('cache ')}
+          <Text color={color}>{state}</Text>
+          {left > 0 ? <Text color={color} bold> {formatCountdown(left)}</Text> : null}
+        </Box>
+      )
+    }
+
+    // Estimated API cost
+    const costPart =
+      m.costUsd === null ? (
+        label('cost —')
+      ) : (
+        <Box>
+          <Text color={costColor(m.costUsd)} bold>~${m.costUsd.toFixed(2)}</Text>
+          {m.isSubscription ? label(' (API est)') : null}
+        </Box>
+      )
+
+    // Last turn's tokens
+    let turnPart = null
+    if (m.lastTurn !== null) {
+      const { input, cacheRead, cacheWrite, output } = m.lastTurn
+      const totalIn = input + cacheRead + cacheWrite
+      const hit = totalIn === 0 ? 0 : Math.round((cacheRead / totalIn) * 100)
+      turnPart = (
+        <Box>
+          {label('last: ')}
+          <Text color="ide">{formatTokens(totalIn)} in</Text>
+          {label(' (')}
+          <Text color={hitColor(hit)}>{hit}% cached</Text>
+          {label(', ')}
+          <Text color="autoAccept">{formatTokens(cacheWrite)} written</Text>
+          {label(') · ')}
+          <Text color="planMode">{formatTokens(output)} out</Text>
+        </Box>
+      )
+    }
+
+    const meterLine = (
+      <Box>
+        {modelPart}
+        {sep}
+        {contextPart}
+        {sep}
+        {cachePart}
+        {sep}
+        {costPart}
+        {turnPart === null ? null : sep}
+        {turnPart}
+      </Box>
+    )
+
+    // MCP servers: the ones called this session first, with their call counts.
+    const { servers, calls } = await read($, mcp)
+    const used = servers.filter(s => (calls[s] ?? 0) > 0).sort((a, b) => calls[b]! - calls[a]!)
+    const idle = servers.filter(s => (calls[s] ?? 0) === 0)
+    const mcpLine = (
+      <Box flexWrap="wrap">
+        {label('mcp ')}
+        {servers.length === 0 ? label('none connected') : null}
+        {used.map(s => (
+          <Box key={`used-${s}`}>
+            <Text color="success"> ● {serverLabel(s)}</Text>
+            <Text color="suggestion" bold> ×{calls[s]}</Text>
+          </Box>
+        ))}
+        {idle.map(s => (
+          <Text key={`idle-${s}`} dimColor> ○ {serverLabel(s)}</Text>
+        ))}
+      </Box>
+    )
+
+    return (
+      <Box flexDirection="column">
+        {meterLine}
+        {mcpLine}
+        {below}
+      </Box>
+    )
+  })
+}

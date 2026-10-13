@@ -1,0 +1,123 @@
+import { expect, mock, test } from 'claude-code/testing'
+import type { Engine } from 'claude-code/testing'
+import type { On } from 'claude-code'
+
+const BAND = {
+  plugin: 'usage-meter',
+  component: 'AbovePrompt',
+  props: {
+    hasSurvey: false,
+    isWorking: false,
+    maxRows: 10,
+    bodyColumns: 200,
+    scroll: { offset: 0, bodyRows: 10 },
+    view: {},
+  },
+} as const
+
+// Stands in for the engine: a session on Opus 5.5 with a 200k window, then one turn.
+async function oneTurn($: Engine, on: On) {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  on('session.model', async () => ({ value: 'Opus 5.5' }))
+  on('session.usage', async () => ({
+    value: { startedAt: 0, context: { window: 200_000 }, rateLimits: [], cost: { usd: 0 } },
+  }))
+  on('tool.list', async () => ({
+    value: [
+      { name: 'Read', description: 'Reads a file.', mcp: false },
+      { name: 'mcp__claude_ai_Gmail__create_draft', description: 'Drafts.', mcp: true },
+      { name: 'mcp__claude_ai_Gmail__search', description: 'Searches.', mcp: true },
+      { name: 'mcp__claude-in-chrome__navigate', description: 'Navigates.', mcp: true },
+    ],
+  }))
+  on('tool.call', async () => ({ result: 'ok', text: 'ok' }))
+  on('session.start', async (_$, e) => ({ cwd: e.cwd }))
+  on('session.measure', async (_$, e) => ({ changed: e.changed }))
+  on('turn.complete', async (_$, e) => ({ text: '', usage: e.usage }))
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.session.measure({
+    context: { tokens: 42_000, window: 200_000, percent: 21 },
+    rateLimits: [],
+    cost: { usd: 1.234 },
+    changed: ['context', 'cost'],
+  })
+  await $.turn.complete({
+    reason: 'answer',
+    answer: 'done',
+    durationMs: 1000,
+    isAborted: false,
+    turnId: 't1',
+    usage: {
+      model: 'claude-opus-5-5',
+      input_tokens: 1000,
+      cache_read_input_tokens: 9000,
+      cache_creation_input_tokens: 0,
+      output_tokens: 500,
+    },
+  })
+  return clock
+}
+
+const textOf = async (ui: { findAll: (q: { type: string }) => Promise<{ text: string }[]> }) =>
+  (await ui.findAll({ type: 'Text' })).map(t => t.text).join('')
+
+test('shows model, context, cost and a hot cache on every surface', async ($, on) => {
+  const clock = await oneTurn($, on)
+  await clock.advance(60_000)
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...BAND, surface })
+    const text = await textOf(ui)
+    expect(text).toContain('Opus 5.5')
+    expect(text).toContain('42k/200k (21%)')
+    expect(text).toContain('~$1.23')
+    expect(text).toContain('cache ● hot 4:00')
+    expect(text).toContain('90% cached')
+    await ui.unmount()
+  }
+})
+
+test('the cache goes cold after the 5m TTL', async ($, on) => {
+  const clock = await oneTurn($, on)
+  await clock.advance(6 * 60_000)
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await textOf(ui)).toContain('cold')
+})
+
+test('a 1h TTL keeps it warm past 5 minutes', { options: { cacheTtl: '1h' } }, async ($, on) => {
+  const clock = await oneTurn($, on)
+  await clock.advance(40 * 60_000)
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await textOf(ui)).toContain('cache ◐ warm 20:00')
+})
+
+test('stays up while a survey holds the band, the survey beneath it', async ($, on) => {
+  on('ui.render', { component: 'AbovePrompt' }, ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return <Text key="survey">How is Claude doing?</Text>
+  })
+  await oneTurn($, on)
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal', props: { ...BAND.props, hasSurvey: true } })
+  const text = await textOf(ui)
+  expect(text).toContain('Opus 5.5')
+  expect(text).toContain('How is Claude doing?')
+})
+
+test('lists connected MCP servers, the ones called this session with their counts', async ($, on) => {
+  await oneTurn($, on)
+  await $.tool.call({ tool: 'mcp__claude_ai_Gmail__search', q: 'x' } as never)
+  await $.tool.call({ tool: 'mcp__claude_ai_Gmail__create_draft', to: 'y' } as never)
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...BAND, surface })
+    const text = await textOf(ui)
+    expect(text).toContain('mcp ')
+    expect(text).toContain('● Gmail ×2')
+    expect(text).toContain('○ claude-in-chrome')
+    await ui.unmount()
+  }
+})

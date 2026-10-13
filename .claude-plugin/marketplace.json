@@ -1,0 +1,17 @@
+{
+  "name": "usage-meter",
+  "owner": {
+    "name": "BastianEG34"
+  },
+  "plugins": [
+    {
+      "name": "usage-meter",
+      "source": "./",
+      "description": "A live band above the prompt: model, context window, prompt-cache temperature, estimated API cost, last-turn tokens and MCP servers in use.",
+      "author": {
+        "name": "BastianEG34"
+      }
+    }
+  ],
+  "description": "Usage meter mod for Claude Code"
+}
