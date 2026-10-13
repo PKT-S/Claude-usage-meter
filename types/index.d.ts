@@ -6,6 +6,8 @@ export type Meter = {
   costUsd: number | null
   isSubscription: boolean
   lastResponseAt: number | null
+  /** Rate-limit windows (`five_hour`, `seven_day`, ...); empty off a subscription. */
+  limits: { kind: string; percentUsed: number; resetsAt?: string }[]
   lastTurn: {
     input: number
     cacheRead: number

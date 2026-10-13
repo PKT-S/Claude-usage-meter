@@ -4,6 +4,7 @@ A Claude Code mod that keeps a live band above the prompt:
 
 ```
 ◆ Opus 5.5 │ ctx ██░░░░░░░░ 42k/200k (21%) │ cache ● hot 4:00 │ ~$1.23 │ last: 10k in (90% cached, 0 written) · 500 out
+session ███░░░░░░░ 35% · resets in 2h 10m │ week █████████░ 85% · resets in 3d 4h
 mcp  ● Gmail ×2  ○ Claude Docs  ○ claude-in-chrome
 ```
 
@@ -12,6 +13,7 @@ mcp  ● Gmail ×2  ○ Claude Docs  ○ claude-in-chrome
 - **Cache**: time left before the prompt cache expires since the last response — `● hot`, `◐ warm` (past half the TTL), `❄ cold`; `● live` while a turn runs.
 - **Cost**: the session total `/cost` reports. On a subscription it is labelled `(API est)`: what it would cost at API prices.
 - **Last turn**: input tokens, share served from cache, tokens written to cache, output tokens.
+- **Usage limits** (subscriptions only): a bar per rate-limit window — the 5-hour `session`, the `week`, a gateway's `spend` limit — with when it resets; yellow at 60%, red at 80%.
 - **MCP**: connected servers. `●` with a call count for those used this session, `○` for idle ones.
 
 Shown in the terminal and the desktop app (not VS Code or mobile). Collapse/expand the band with `ctrl+x ctrl+a`.

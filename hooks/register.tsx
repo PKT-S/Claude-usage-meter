@@ -11,6 +11,7 @@ const EMPTY: Meter = {
   costUsd: null,
   isSubscription: false,
   lastResponseAt: null,
+  limits: [],
   lastTurn: null,
 }
 
@@ -62,6 +63,25 @@ function bar(percent: number, cells = 10): string {
   return '█'.repeat(filled) + '░'.repeat(cells - filled)
 }
 
+const LIMIT_LABELS: Record<string, string> = {
+  five_hour: 'session',
+  seven_day: 'week',
+  spend_limit: 'spend',
+}
+
+/** Time until an ISO timestamp, coarse: `2h 10m`, `3d 4h`, `45m`. */
+function formatResetIn(resetsAt: string | undefined, t: number): string | null {
+  if (resetsAt === undefined) return null
+  const ms = Date.parse(resetsAt) - t
+  if (Number.isNaN(ms)) return null
+  const minutes = Math.max(0, Math.ceil(ms / MINUTE))
+  const days = Math.floor(minutes / 1440)
+  const hours = Math.floor((minutes % 1440) / 60)
+  if (days > 0) return `${days}d ${hours}h`
+  if (hours > 0) return `${hours}h ${minutes % 60}m`
+  return `${minutes}m`
+}
+
 function contextColor(percent: number): string {
   if (percent >= 80) return 'error'
   if (percent >= 60) return 'warning'
@@ -99,17 +119,19 @@ export const register: Register = (on, options) => {
       contextPercent: usage.context.percent ?? null,
       costUsd: usage.cost?.usd ?? null,
       isSubscription: usage.rateLimits.length > 0,
+      limits: usage.rateLimits.map(l => ({ ...l })),
     }))
     await refreshServers($)
     const startedAt = await $.clock.now()
     await update($, now, () => startedAt)
 
-    // Tick the clock only while a cache countdown is running.
+    // Tick every second while a cache countdown runs, else once a minute
+    // for the rate-limit reset times.
     $.clock.every(1000, async () => {
       const m = await read($, meter)
-      if (m.lastResponseAt === null) return
       const t = await $.clock.now()
-      if (t - m.lastResponseAt > ttlFor(m) + 2000) return
+      const isCounting = m.lastResponseAt !== null && t - m.lastResponseAt <= ttlFor(m) + 2000
+      if (!isCounting && t - (await read($, now)) < MINUTE) return
       await update($, now, () => t)
     })
 
@@ -124,6 +146,7 @@ export const register: Register = (on, options) => {
       contextPercent: e.context.percent ?? null,
       costUsd: e.cost?.usd ?? m.costUsd,
       isSubscription: m.isSubscription || e.rateLimits.length > 0,
+      limits: e.rateLimits.length > 0 ? e.rateLimits.map(l => ({ ...l })) : m.limits,
     }))
     return next(e)
   })
@@ -287,6 +310,26 @@ export const register: Register = (on, options) => {
     const { servers, calls } = await read($, mcp)
     const used = servers.filter(s => (calls[s] ?? 0) > 0).sort((a, b) => calls[b]! - calls[a]!)
     const idle = servers.filter(s => (calls[s] ?? 0) === 0)
+    // Rate-limit windows: the 5-hour session, the week, a gateway's spend limit.
+    const limitsLine =
+      m.limits.length === 0 ? null : (
+        <Box flexWrap="wrap">
+          {m.limits.map((l, i) => {
+            const color = contextColor(l.percentUsed)
+            const resetIn = formatResetIn(l.resetsAt, t)
+            return (
+              <Box key={`limit-${l.kind}`}>
+                {i > 0 ? sep : null}
+                {label(`${LIMIT_LABELS[l.kind] ?? l.kind} `)}
+                <Text color={color}>{bar(Math.min(100, l.percentUsed))}</Text>
+                <Text color={color} bold> {Math.round(l.percentUsed)}%</Text>
+                {resetIn === null ? null : label(` · resets in ${resetIn}`)}
+              </Box>
+            )
+          })}
+        </Box>
+      )
+
     const mcpLine = (
       <Box flexWrap="wrap">
         {label('mcp ')}
@@ -306,6 +349,7 @@ export const register: Register = (on, options) => {
     return (
       <Box flexDirection="column">
         {meterLine}
+        {limitsLine}
         {mcpLine}
         {below}
       </Box>

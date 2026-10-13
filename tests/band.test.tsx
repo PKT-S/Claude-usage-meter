@@ -121,3 +121,25 @@ test('lists connected MCP servers, the ones called this session with their count
     await ui.unmount()
   }
 })
+
+test('draws a bar for each rate-limit window with its reset time', async ($, on) => {
+  await oneTurn($, on)
+  const at = (ms: number) => new Date(1_000_000 + ms).toISOString()
+  await $.session.measure({
+    context: { tokens: 42_000, window: 200_000, percent: 21 },
+    rateLimits: [
+      { kind: 'five_hour', percentUsed: 34.5, resetsAt: at((2 * 60 + 10) * 60_000) },
+      { kind: 'seven_day', percentUsed: 85, resetsAt: at((3 * 24 + 4) * 3_600_000) },
+    ],
+    changed: ['rateLimits'],
+  })
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...BAND, surface })
+    const text = await textOf(ui)
+    expect(text).toContain('session ███░░░░░░░ 35% · resets in 2h 10m')
+    expect(text).toContain('week █████████░ 85% · resets in 3d 4h')
+    expect(text).toContain('(API est)')
+    await ui.unmount()
+  }
+})
