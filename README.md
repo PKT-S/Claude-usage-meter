@@ -2,11 +2,7 @@
 
 A Claude Code mod that keeps a live band above the prompt:
 
-```
-◆ Opus 5.5 │ ctx ██░░░░░░░░ 42k/200k (21%) │ cache ● hot 4:00 │ ~$1.23 │ last: 10k in (90% cached, 0 written) · 500 out
-session ███░░░░░░░ 35% · resets in 2h 10m │ week █████████░ 85% · resets in 3d 4h
-mcp  ● Gmail ×2  ○ Claude Docs  ○ claude-in-chrome
-```
+![The usage-meter band above the Claude Code prompt](docs/band.png)
 
 - **Model**: the session's model, as `/model` shows it.
 - **Effort**: the reasoning effort (`/effort`) the last request ran at; it appears after the first reply and follows changes on the next one.
