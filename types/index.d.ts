@@ -27,6 +27,6 @@ export type McpUsage = {
 
 declare module 'claude-code' {
   interface PluginState {
-    'usage-meter': { meter: Meter; now: number; mcp: McpUsage }
+    'usage-meter': { meter: Meter; now: number; mcp: McpUsage; working: boolean; paneAsked: boolean }
   }
 }

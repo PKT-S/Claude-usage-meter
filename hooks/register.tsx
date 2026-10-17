@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register, RenderChildren } from 'claude-code'
+import type { ElementTable, EngineInterface, Register, RenderChildren, RenderElement } from 'claude-code'
 
 import type { McpUsage, Meter } from '../types'
 
@@ -20,6 +20,15 @@ const meter = atom({ plugin: 'usage-meter', key: 'meter' } as const, EMPTY)
 const now = atom({ plugin: 'usage-meter', key: 'now' } as const, 0)
 const NO_MCP: McpUsage = { servers: [], calls: {} }
 const mcp = atom({ plugin: 'usage-meter', key: 'mcp' } as const, NO_MCP)
+/** A main-loop turn is running: the pane has no `isWorking` prop of its own. */
+const working = atom({ plugin: 'usage-meter', key: 'working' } as const, false)
+/** The person opened the pane with /meter, so it stays when the app that wanted it leaves. */
+const paneAsked = atom({ plugin: 'usage-meter', key: 'paneAsked' } as const, false)
+
+const PANE = 'usage-meter'
+const PANE_ARGS = { id: PANE, title: 'Usage meter', rows: 4 }
+/** Surfaces that draw panes but no band above the prompt. */
+const PANE_SURFACES: ReadonlySet<string> = new Set(['vscode', 'mobile'])
 
 const MINUTE = 60_000
 
@@ -109,6 +118,209 @@ function hitColor(percent: number): string {
   return 'error'
 }
 
+type MeterElements = { Box: ElementTable['Box']; Text: ElementTable['Text'] }
+
+/** The meter's rows, the same in the band above the prompt and in the pane. */
+function meterTree(
+  ui: MeterElements,
+  m: Meter,
+  t: number,
+  usage: McpUsage,
+  isWorking: boolean,
+  ttl: number,
+): RenderElement {
+  const { Box, Text } = ui
+  const sep = <Text dimColor> │ </Text>
+  const label = (text: string) => <Text dimColor>{text}</Text>
+
+  // Model
+  const modelPart = (
+    <Box>
+      <Text color="claude">◆ </Text>
+      <Text color="claude" bold>{m.model ?? '…'}</Text>
+      {m.effort === null ? null : (
+        <Box>
+          {label(' · effort ')}
+          <Text color={EFFORT_COLORS[m.effort] ?? 'ide'} bold>{m.effort}</Text>
+        </Box>
+      )}
+    </Box>
+  )
+
+  // A bordered cell, its border the colour of what it holds.
+  const cell = (key: string, color: string, children: RenderChildren) => (
+    <Box key={key} borderStyle="round" borderColor={color} paddingX={1}>
+      {children}
+    </Box>
+  )
+
+  // The gauges: the context window, then the rate-limit windows (the 5-hour
+  // session, the week, a gateway's spend limit).
+  type Gauge = { key: string; name: string; color: string; body: RenderChildren }
+  const gauges: Gauge[] = []
+  if (m.contextWindow === null) {
+    gauges.push({ key: 'ctx', name: 'ctx', color: 'inactive', body: label('—') })
+  } else if (m.contextPercent === null || m.contextTokens === null) {
+    gauges.push({
+      key: 'ctx',
+      name: 'ctx',
+      color: 'success',
+      body: (
+        <Box>
+          <Text color="success">{bar(0)}</Text>
+          <Text color="suggestion"> 0/{formatTokens(m.contextWindow)}</Text>
+        </Box>
+      ),
+    })
+  } else {
+    const color = contextColor(m.contextPercent)
+    gauges.push({
+      key: 'ctx',
+      name: 'ctx',
+      color,
+      body: (
+        <Box>
+          <Text color={color}>{bar(m.contextPercent)}</Text>
+          <Text color="suggestion"> {formatTokens(m.contextTokens)}</Text>
+          <Text dimColor>/{formatTokens(m.contextWindow)}</Text>
+          <Text color={color} bold> ({m.contextPercent}%)</Text>
+        </Box>
+      ),
+    })
+  }
+  for (const l of m.limits) {
+    const color = contextColor(l.percentUsed)
+    const resetIn = formatResetIn(l.resetsAt, t)
+    gauges.push({
+      key: `limit-${l.kind}`,
+      name: LIMIT_LABELS[l.kind] ?? l.kind,
+      color,
+      body: (
+        <Box>
+          <Text color={color}>{bar(Math.min(100, l.percentUsed))}</Text>
+          <Text color={color} bold> {Math.round(l.percentUsed)}%</Text>
+          {resetIn === null ? null : label(` · resets in ${resetIn}`)}
+        </Box>
+      ),
+    })
+  }
+
+  // Cache temperature
+  const ttlLabel = ttl === 60 * MINUTE ? '1h' : '5m'
+  let cachePart
+  if (isWorking) {
+    cachePart = (
+      <Box>
+        {label('cache ')}
+        <Text color="planMode" bold>● live</Text>
+      </Box>
+    )
+  } else if (m.lastResponseAt === null) {
+    cachePart = label(`cache ○ empty (${ttlLabel})`)
+  } else {
+    const left = m.lastResponseAt + ttl - t
+    const [color, state] =
+      left <= 0 ? ['error', '❄ cold'] : left > ttl / 2 ? ['success', '● hot'] : ['warning', '◐ warm']
+    cachePart = (
+      <Box>
+        {label('cache ')}
+        <Text color={color}>{state}</Text>
+        {left > 0 ? <Text color={color} bold> {formatCountdown(left)}</Text> : null}
+      </Box>
+    )
+  }
+
+  // Estimated API cost
+  const costPart =
+    m.costUsd === null ? (
+      label('cost —')
+    ) : (
+      <Box>
+        <Text color={costColor(m.costUsd)} bold>~${m.costUsd.toFixed(2)}</Text>
+        {m.isSubscription ? label(' (API est)') : null}
+      </Box>
+    )
+
+  // Last turn's tokens
+  let turnPart = null
+  if (m.lastTurn !== null) {
+    const { input, cacheRead, cacheWrite, output } = m.lastTurn
+    const totalIn = input + cacheRead + cacheWrite
+    const hit = totalIn === 0 ? 0 : Math.round((cacheRead / totalIn) * 100)
+    turnPart = (
+      <Box>
+        {label('last: ')}
+        <Text color="ide">{formatTokens(totalIn)} in</Text>
+        {label(' (')}
+        <Text color={hitColor(hit)}>{hit}% cached</Text>
+        {label(', ')}
+        <Text color="autoAccept">{formatTokens(cacheWrite)} written</Text>
+        {label(') · ')}
+        <Text color="planMode">{formatTokens(output)} out</Text>
+      </Box>
+    )
+  }
+
+  // MCP servers: the ones called this session first, with their call counts.
+  const { servers, calls } = usage
+  const used = servers.filter(s => (calls[s] ?? 0) > 0).sort((a, b) => calls[b]! - calls[a]!)
+  const idle = servers.filter(s => (calls[s] ?? 0) === 0)
+  const mcpEntries = [
+    ...used.map(s => (
+      <Box key={`used-${s}`}>
+        <Text color="success">● {serverLabel(s)}</Text>
+        <Text color="suggestion" bold> ×{calls[s]}</Text>
+      </Box>
+    )),
+    ...idle.map(s => (
+      <Text key={`idle-${s}`} dimColor>○ {serverLabel(s)}</Text>
+    )),
+  ]
+
+  const meterLine = (
+    <Box flexWrap="wrap">
+      {modelPart}
+      {sep}
+      {cachePart}
+      {sep}
+      {costPart}
+      {turnPart === null ? null : sep}
+      {turnPart}
+    </Box>
+  )
+
+  // Every gauge side by side, each in its own cell.
+  const barsLine = (
+    <Box flexWrap="wrap">
+      {gauges.map(g =>
+        cell(
+          g.key,
+          g.color,
+          <Box>
+            {label(`${g.name} `)}
+            {g.body}
+          </Box>,
+        ),
+      )}
+    </Box>
+  )
+
+  const mcpLine = (
+    <Box flexWrap="wrap" columnGap={1}>
+      {label('mcp')}
+      {servers.length === 0 ? label('none connected') : mcpEntries}
+    </Box>
+  )
+
+  return (
+    <Box flexDirection="column">
+      {meterLine}
+      {barsLine}
+      {mcpLine}
+    </Box>
+  )
+}
+
 export const register: Register = (on, options) => {
   const ttlSetting = String(options.cacheTtl ?? 'auto')
 
@@ -131,6 +343,8 @@ export const register: Register = (on, options) => {
       limits: usage.rateLimits.map(l => ({ ...l })),
     }))
     await refreshServers($)
+    await $.command.register({ name: 'meter', description: 'Show the usage meter in a pane' })
+    if (e.surface !== null && PANE_SURFACES.has(e.surface)) void $.ui.open(PANE_ARGS)
     const startedAt = await $.clock.now()
     await update($, now, () => startedAt)
 
@@ -160,8 +374,14 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
+  on('turn.start', async ($, e, next) => {
+    await update($, working, () => true)
+    return next(e)
+  })
+
   on('turn.complete', async ($, e, next) => {
     if (e.agentId !== undefined) return next(e)
+    await update($, working, () => false)
 
     const [t, model] = await Promise.all([$.clock.now(), $.session.model()])
     await update($, meter, m => ({
@@ -206,6 +426,7 @@ export const register: Register = (on, options) => {
     if (e.reason === 'clear') {
       await update($, meter, m => ({ ...m, lastResponseAt: null, lastTurn: null }))
       await update($, mcp, u => ({ ...u, calls: {} }))
+      await update($, working, () => false)
     }
     return next(e)
   })
@@ -213,200 +434,46 @@ export const register: Register = (on, options) => {
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     // Whatever else draws in this band (another mod's band, the engine's survey) goes beneath the meter.
     const below = await next(e)
-
-    const m = await read($, meter)
-    const t = await read($, now)
-    const { Box, Text } = $.ui.resolve(e)
-    const sep = <Text dimColor> │ </Text>
-    const label = (text: string) => <Text dimColor>{text}</Text>
-
-    // Model
-    const modelPart = (
-      <Box>
-        <Text color="claude">◆ </Text>
-        <Text color="claude" bold>{m.model ?? '…'}</Text>
-        {m.effort === null ? null : (
-          <Box>
-            {label(' · effort ')}
-            <Text color={EFFORT_COLORS[m.effort] ?? 'ide'} bold>{m.effort}</Text>
-          </Box>
-        )}
-      </Box>
-    )
-
-    // A bordered cell, its border the colour of what it holds.
-    const cell = (key: string, color: string, children: RenderChildren) => (
-      <Box key={key} borderStyle="round" borderColor={color} paddingX={1}>
-        {children}
-      </Box>
-    )
-
-    // The gauges: the context window, then the rate-limit windows (the 5-hour
-    // session, the week, a gateway's spend limit).
-    type Gauge = { key: string; name: string; color: string; body: RenderChildren }
-    const gauges: Gauge[] = []
-    if (m.contextWindow === null) {
-      gauges.push({ key: 'ctx', name: 'ctx', color: 'inactive', body: label('—') })
-    } else if (m.contextPercent === null || m.contextTokens === null) {
-      gauges.push({
-        key: 'ctx',
-        name: 'ctx',
-        color: 'success',
-        body: (
-          <Box>
-            <Text color="success">{bar(0)}</Text>
-            <Text color="suggestion"> 0/{formatTokens(m.contextWindow)}</Text>
-          </Box>
-        ),
-      })
-    } else {
-      const color = contextColor(m.contextPercent)
-      gauges.push({
-        key: 'ctx',
-        name: 'ctx',
-        color,
-        body: (
-          <Box>
-            <Text color={color}>{bar(m.contextPercent)}</Text>
-            <Text color="suggestion"> {formatTokens(m.contextTokens)}</Text>
-            <Text dimColor>/{formatTokens(m.contextWindow)}</Text>
-            <Text color={color} bold> ({m.contextPercent}%)</Text>
-          </Box>
-        ),
-      })
-    }
-    for (const l of m.limits) {
-      const color = contextColor(l.percentUsed)
-      const resetIn = formatResetIn(l.resetsAt, t)
-      gauges.push({
-        key: `limit-${l.kind}`,
-        name: LIMIT_LABELS[l.kind] ?? l.kind,
-        color,
-        body: (
-          <Box>
-            <Text color={color}>{bar(Math.min(100, l.percentUsed))}</Text>
-            <Text color={color} bold> {Math.round(l.percentUsed)}%</Text>
-            {resetIn === null ? null : label(` · resets in ${resetIn}`)}
-          </Box>
-        ),
-      })
-    }
-
-    // Cache temperature
-    const ttl = ttlFor(m)
-    const ttlLabel = ttl === 60 * MINUTE ? '1h' : '5m'
-    let cachePart
-    if (e.props.isWorking) {
-      cachePart = (
-        <Box>
-          {label('cache ')}
-          <Text color="planMode" bold>● live</Text>
-        </Box>
-      )
-    } else if (m.lastResponseAt === null) {
-      cachePart = label(`cache ○ empty (${ttlLabel})`)
-    } else {
-      const left = m.lastResponseAt + ttl - t
-      const [color, state] =
-        left <= 0 ? ['error', '❄ cold'] : left > ttl / 2 ? ['success', '● hot'] : ['warning', '◐ warm']
-      cachePart = (
-        <Box>
-          {label('cache ')}
-          <Text color={color}>{state}</Text>
-          {left > 0 ? <Text color={color} bold> {formatCountdown(left)}</Text> : null}
-        </Box>
-      )
-    }
-
-    // Estimated API cost
-    const costPart =
-      m.costUsd === null ? (
-        label('cost —')
-      ) : (
-        <Box>
-          <Text color={costColor(m.costUsd)} bold>~${m.costUsd.toFixed(2)}</Text>
-          {m.isSubscription ? label(' (API est)') : null}
-        </Box>
-      )
-
-    // Last turn's tokens
-    let turnPart = null
-    if (m.lastTurn !== null) {
-      const { input, cacheRead, cacheWrite, output } = m.lastTurn
-      const totalIn = input + cacheRead + cacheWrite
-      const hit = totalIn === 0 ? 0 : Math.round((cacheRead / totalIn) * 100)
-      turnPart = (
-        <Box>
-          {label('last: ')}
-          <Text color="ide">{formatTokens(totalIn)} in</Text>
-          {label(' (')}
-          <Text color={hitColor(hit)}>{hit}% cached</Text>
-          {label(', ')}
-          <Text color="autoAccept">{formatTokens(cacheWrite)} written</Text>
-          {label(') · ')}
-          <Text color="planMode">{formatTokens(output)} out</Text>
-        </Box>
-      )
-    }
-
-    // MCP servers: the ones called this session first, with their call counts.
-    const { servers, calls } = await read($, mcp)
-    const used = servers.filter(s => (calls[s] ?? 0) > 0).sort((a, b) => calls[b]! - calls[a]!)
-    const idle = servers.filter(s => (calls[s] ?? 0) === 0)
-    const mcpEntries = [
-      ...used.map(s => (
-        <Box key={`used-${s}`}>
-          <Text color="success">● {serverLabel(s)}</Text>
-          <Text color="suggestion" bold> ×{calls[s]}</Text>
-        </Box>
-      )),
-      ...idle.map(s => (
-        <Text key={`idle-${s}`} dimColor>○ {serverLabel(s)}</Text>
-      )),
-    ]
-
-    const meterLine = (
-      <Box>
-        {modelPart}
-        {sep}
-        {cachePart}
-        {sep}
-        {costPart}
-        {turnPart === null ? null : sep}
-        {turnPart}
-      </Box>
-    )
-
-    // Every gauge side by side, each in its own cell.
-    const barsLine = (
-      <Box flexWrap="wrap">
-        {gauges.map(g =>
-          cell(
-            g.key,
-            g.color,
-            <Box>
-              {label(`${g.name} `)}
-              {g.body}
-            </Box>,
-          ),
-        )}
-      </Box>
-    )
-
-    const mcpLine = (
-      <Box flexWrap="wrap" columnGap={1}>
-        {label('mcp')}
-        {servers.length === 0 ? label('none connected') : mcpEntries}
-      </Box>
-    )
-
+    const [m, t, usage] = await Promise.all([read($, meter), read($, now), read($, mcp)])
+    const ui = $.ui.resolve(e)
+    const { Box } = ui
     return (
       <Box flexDirection="column">
-        {meterLine}
-        {barsLine}
-        {mcpLine}
+        {meterTree(ui, m, t, usage, e.props.isWorking, ttlFor(m))}
         {below}
       </Box>
     )
+  })
+
+  // VS Code and the mobile app draw no band above the prompt: there the meter is a pane.
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const [m, t, usage, isWorking] = await Promise.all([
+      read($, meter),
+      read($, now),
+      read($, mcp),
+      read($, working),
+    ])
+    return meterTree($.ui.resolve(e), m, t, usage, isWorking, ttlFor(m))
+  })
+
+  on('command.run', { command: 'meter' }, async $ => {
+    await update($, paneAsked, () => true)
+    const opened = await $.ui.open(PANE_ARGS)
+    return { text: opened.isPlaced ? 'Usage meter opened.' : `Usage meter waits: ${opened.reason}` }
+  })
+
+  on('session.attach', async ($, e, next) => {
+    const attached = await next(e)
+    if (PANE_SURFACES.has(e.surface)) void $.ui.open(PANE_ARGS)
+    return attached
+  })
+
+  on('session.detach', async ($, e, next) => {
+    const detached = await next(e)
+    if (PANE_SURFACES.has(e.surface) && !(await read($, paneAsked))) {
+      const surfaces = await $.session.surfaces()
+      if (!surfaces.some(s => PANE_SURFACES.has(s))) await $.ui.close({ id: PANE })
+    }
+    return detached
   })
 }

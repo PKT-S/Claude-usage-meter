@@ -13,7 +13,7 @@ A Claude Code mod that keeps a live band above the prompt:
 - **Usage limits** (subscriptions only): a bar per rate-limit window — the 5-hour `session`, the `week`, a gateway's `spend` limit — with when it resets; yellow at 60%, red at 80%.
 - **MCP**: connected servers. `●` with a call count for those used this session, `○` for idle ones.
 
-Shown in the terminal and the desktop app (not VS Code or mobile). Collapse/expand the band with `ctrl+x ctrl+a`.
+In the terminal and the desktop app it is a band above the prompt; collapse/expand it with `ctrl+x ctrl+a`. VS Code and the mobile app (watching a session on your computer through Remote Control) have no such band, so there the meter opens as a pane on its own. `/meter` opens that pane on any surface.
 
 ## Install
 

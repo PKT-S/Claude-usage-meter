@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
-import type { On } from 'claude-code'
+import type { On, RenderSurface } from 'claude-code'
 
 const BAND = {
   plugin: 'usage-meter',
@@ -14,6 +14,23 @@ const BAND = {
     view: {},
   },
 } as const
+
+const PANE = {
+  plugin: 'usage-meter',
+  component: 'Pane',
+  requestId: 'usage-meter',
+  props: {
+    title: 'Usage meter',
+    isFocused: false,
+    bodyColumns: 60,
+    placement: 'inline',
+    scroll: { offset: 0, bodyRows: 4 },
+    view: {},
+  },
+} as const
+
+// What the engine was asked about panes, and the surfaces it draws on.
+const engine = { opened: [] as string[], closed: [] as string[], surfaces: ['terminal'] as RenderSurface[] }
 
 // Stands in for the engine: a session on Opus 5.5 with a 200k window, then one turn.
 // `below` is what draws beneath the meter in the band (a survey, another mod's band).
@@ -39,6 +56,22 @@ async function oneTurn($: Engine, on: On, below?: string) {
   on('session.start', async (_$, e) => ({ cwd: e.cwd }))
   on('session.measure', async (_$, e) => ({ changed: e.changed }))
   on('turn.complete', async (_$, e) => ({ text: '', usage: e.usage }))
+  on('turn.start', async (_$, e) => ({ turnId: e.turnId }))
+  on('command.register', async (_$, e) => ({ value: { command: e.name } }))
+  engine.opened = []
+  engine.closed = []
+  engine.surfaces = ['terminal']
+  on('ui.open', async (_$, e) => {
+    engine.opened.push(e.id)
+    return { value: { isPlaced: true } }
+  })
+  on('ui.close', async (_$, e) => {
+    engine.closed.push(e.id)
+    return { value: undefined }
+  })
+  on('session.surfaces', async () => ({ value: engine.surfaces }))
+  on('session.attach', async (_$, e) => ({ clientId: e.clientId }))
+  on('session.detach', async (_$, e) => ({ clientId: e.clientId }))
   on('turn.step', async function* (_$, e) {
     return { turnId: e.turnId, index: e.index, answer: 'done', toolUses: [], stopReason: 'end_turn', usage: null }
   })
@@ -178,4 +211,43 @@ test('draws a bar for each rate-limit window with its reset time', async ($, on)
     expect(text).toContain('(API est)')
     await ui.unmount()
   }
+})
+
+test('VS Code and the phone get the meter as a pane while attached', async ($, on) => {
+  await oneTurn($, on)
+  expect(engine.opened).toEqual([])
+
+  engine.surfaces = ['terminal', 'mobile']
+  await $.session.attach({ surface: 'mobile', clientId: 'phone' })
+  expect(engine.opened).toEqual(['usage-meter'])
+
+  for (const surface of ['vscode', 'mobile'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    const text = await textOf(ui)
+    expect(text).toContain('Opus 5.5 · effort high')
+    expect(text).toContain('42k/200k (21%)')
+    expect(text).toContain('cache ● hot 5:00')
+    await ui.unmount()
+  }
+
+  engine.surfaces = ['terminal']
+  await $.session.detach({ surface: 'mobile', clientId: 'phone', reason: 'detach' })
+  expect(engine.closed).toEqual(['usage-meter'])
+})
+
+test('/meter opens the pane anywhere and keeps it when the phone leaves', async ($, on) => {
+  await oneTurn($, on)
+  const ran = await $.command.run({ command: 'meter', args: '' } as never)
+  expect(JSON.stringify(ran)).toContain('Usage meter opened.')
+  expect(engine.opened).toEqual(['usage-meter'])
+
+  await $.session.detach({ surface: 'mobile', clientId: 'phone', reason: 'detach' })
+  expect(engine.closed).toEqual([])
+})
+
+test('the pane shows the cache as live while a turn runs', async ($, on) => {
+  await oneTurn($, on)
+  await $.turn.start({ text: 'hi', turnId: 't2' })
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  expect(await textOf(ui)).toContain('cache ● live')
 })
