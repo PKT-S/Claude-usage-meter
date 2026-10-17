@@ -1,5 +1,7 @@
 export type Meter = {
   model: string | null
+  /** Reasoning effort of the last main-loop request (`high`, or a token budget); null before one. */
+  effort: string | null
   contextTokens: number | null
   contextWindow: number | null
   contextPercent: number | null

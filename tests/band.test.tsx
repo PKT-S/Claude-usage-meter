@@ -16,8 +16,13 @@ const BAND = {
 } as const
 
 // Stands in for the engine: a session on Opus 5.5 with a 200k window, then one turn.
-async function oneTurn($: Engine, on: On) {
+// `below` is what draws beneath the meter in the band (a survey, another mod's band).
+async function oneTurn($: Engine, on: On, below?: string) {
   const clock = mock.clock(on, { now: 1_000_000 })
+  on('ui.render', { component: 'AbovePrompt' }, ($, e) => {
+    const { Box, Text } = $.ui.resolve(e)
+    return below === undefined ? <Box key="below" /> : <Text key="below">{below}</Text>
+  })
   on('session.model', async () => ({ value: 'Opus 5.5' }))
   on('session.usage', async () => ({
     value: { startedAt: 0, context: { window: 200_000 }, rateLimits: [], cost: { usd: 0 } },
@@ -34,6 +39,9 @@ async function oneTurn($: Engine, on: On) {
   on('session.start', async (_$, e) => ({ cwd: e.cwd }))
   on('session.measure', async (_$, e) => ({ changed: e.changed }))
   on('turn.complete', async (_$, e) => ({ text: '', usage: e.usage }))
+  on('turn.step', async function* (_$, e) {
+    return { turnId: e.turnId, index: e.index, answer: 'done', toolUses: [], stopReason: 'end_turn', usage: null }
+  })
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await $.session.measure({
@@ -42,6 +50,7 @@ async function oneTurn($: Engine, on: On) {
     cost: { usd: 1.234 },
     changed: ['context', 'cost'],
   })
+  await step($, { effort: 'high' })
   await $.turn.complete({
     reason: 'answer',
     answer: 'done',
@@ -59,6 +68,13 @@ async function oneTurn($: Engine, on: On) {
   return clock
 }
 
+// One model request, read to its end.
+async function step($: Engine, input: { effort?: string; agentId?: string }) {
+  const stream = $.turn.step({ turnId: 't1', index: 0, model: 'claude-opus-5-5', messageCount: 1, ...input } as never)
+  for await (const _ of stream);
+  return stream.result
+}
+
 const textOf = async (ui: { findAll: (q: { type: string }) => Promise<{ text: string }[]> }) =>
   (await ui.findAll({ type: 'Text' })).map(t => t.text).join('')
 
@@ -69,7 +85,7 @@ test('shows model, context, cost and a hot cache on every surface', async ($, on
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...BAND, surface })
     const text = await textOf(ui)
-    expect(text).toContain('Opus 5.5')
+    expect(text).toContain('Opus 5.5 · effort high')
     expect(text).toContain('42k/200k (21%)')
     expect(text).toContain('~$1.23')
     expect(text).toContain('cache ● hot 4:00')
@@ -95,16 +111,36 @@ test('a 1h TTL keeps it warm past 5 minutes', { options: { cacheTtl: '1h' } }, a
 })
 
 test('stays up while a survey holds the band, the survey beneath it', async ($, on) => {
-  on('ui.render', { component: 'AbovePrompt' }, ($, e) => {
-    const { Text } = $.ui.resolve(e)
-    return <Text key="survey">How is Claude doing?</Text>
-  })
-  await oneTurn($, on)
+  await oneTurn($, on, 'How is Claude doing?')
 
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal', props: { ...BAND.props, hasSurvey: true } })
   const text = await textOf(ui)
   expect(text).toContain('Opus 5.5')
   expect(text).toContain('How is Claude doing?')
+})
+
+test("keeps another mod's band beneath the meter", async ($, on) => {
+  await oneTurn($, on, 'Last: 1m12s (est 1m30s)')
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...BAND, surface })
+    const text = await textOf(ui)
+    expect(text).toContain('Opus 5.5')
+    expect(text).toContain('Last: 1m12s (est 1m30s)')
+    await ui.unmount()
+  }
+})
+
+test("shows the main loop's effort, not a subagent's", async ($, on) => {
+  await oneTurn($, on)
+  await step($, { effort: 'low', agentId: 'sub-1' })
+  let ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await textOf(ui)).toContain('effort high')
+  await ui.unmount()
+
+  await step($, { effort: 'max' })
+  ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await textOf(ui)).toContain('effort max')
 })
 
 test('lists connected MCP servers, the ones called this session with their counts', async ($, on) => {
@@ -115,7 +151,7 @@ test('lists connected MCP servers, the ones called this session with their count
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...BAND, surface })
     const text = await textOf(ui)
-    expect(text).toContain('mcp ')
+    expect(text).toContain('mcp')
     expect(text).toContain('● Gmail ×2')
     expect(text).toContain('○ claude-in-chrome')
     await ui.unmount()

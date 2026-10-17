@@ -9,6 +9,7 @@ mcp  ● Gmail ×2  ○ Claude Docs  ○ claude-in-chrome
 ```
 
 - **Model**: the session's model, as `/model` shows it.
+- **Effort**: the reasoning effort (`/effort`) the last request ran at; it appears after the first reply and follows changes on the next one.
 - **Context**: window fill; the bar goes yellow at 60% and red at 80%.
 - **Cache**: time left before the prompt cache expires since the last response — `● hot`, `◐ warm` (past half the TTL), `❄ cold`; `● live` while a turn runs.
 - **Cost**: the session total `/cost` reports. On a subscription it is labelled `(API est)`: what it would cost at API prices.

@@ -1,10 +1,11 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
 import type { McpUsage, Meter } from '../types'
 
 const EMPTY: Meter = {
   model: null,
+  effort: null,
   contextTokens: null,
   contextWindow: null,
   contextPercent: null,
@@ -94,6 +95,14 @@ function costColor(usd: number): string {
   return 'success'
 }
 
+const EFFORT_COLORS: Record<string, string> = {
+  low: 'suggestion',
+  medium: 'success',
+  high: 'warning',
+  xhigh: 'autoAccept',
+  max: 'error',
+}
+
 function hitColor(percent: number): string {
   if (percent >= 70) return 'success'
   if (percent >= 30) return 'warning'
@@ -173,6 +182,15 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
+  // The engine exposes no effort getter; each main-loop request carries the setting in force.
+  on('turn.step', async function* ($, e, next) {
+    if (e.agentId === undefined) {
+      const effort = e.effort === undefined ? null : String(e.effort)
+      await update($, meter, m => (m.effort === effort ? m : { ...m, effort }))
+    }
+    return yield* next(e)
+  })
+
   on('tool.call', async ($, e, next) => {
     const server = mcpServerOf(e.tool)
     if (server !== null) {
@@ -193,8 +211,8 @@ export const register: Register = (on, options) => {
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
-    // Whatever the engine draws in this band (a survey) goes beneath the meter.
-    const below = e.props.hasSurvey ? await next(e) : null
+    // Whatever else draws in this band (another mod's band, the engine's survey) goes beneath the meter.
+    const below = await next(e)
 
     const m = await read($, meter)
     const t = await read($, now)
@@ -207,32 +225,71 @@ export const register: Register = (on, options) => {
       <Box>
         <Text color="claude">◆ </Text>
         <Text color="claude" bold>{m.model ?? '…'}</Text>
+        {m.effort === null ? null : (
+          <Box>
+            {label(' · effort ')}
+            <Text color={EFFORT_COLORS[m.effort] ?? 'ide'} bold>{m.effort}</Text>
+          </Box>
+        )}
       </Box>
     )
 
-    // Context window
-    let contextPart
+    // A bordered cell, its border the colour of what it holds.
+    const cell = (key: string, color: string, children: RenderChildren) => (
+      <Box key={key} borderStyle="round" borderColor={color} paddingX={1}>
+        {children}
+      </Box>
+    )
+
+    // The gauges: the context window, then the rate-limit windows (the 5-hour
+    // session, the week, a gateway's spend limit).
+    type Gauge = { key: string; name: string; color: string; body: RenderChildren }
+    const gauges: Gauge[] = []
     if (m.contextWindow === null) {
-      contextPart = label('ctx —')
+      gauges.push({ key: 'ctx', name: 'ctx', color: 'inactive', body: label('—') })
     } else if (m.contextPercent === null || m.contextTokens === null) {
-      contextPart = (
-        <Box>
-          {label('ctx ')}
-          <Text color="success">{bar(0)}</Text>
-          <Text color="suggestion"> 0/{formatTokens(m.contextWindow)}</Text>
-        </Box>
-      )
+      gauges.push({
+        key: 'ctx',
+        name: 'ctx',
+        color: 'success',
+        body: (
+          <Box>
+            <Text color="success">{bar(0)}</Text>
+            <Text color="suggestion"> 0/{formatTokens(m.contextWindow)}</Text>
+          </Box>
+        ),
+      })
     } else {
       const color = contextColor(m.contextPercent)
-      contextPart = (
-        <Box>
-          {label('ctx ')}
-          <Text color={color}>{bar(m.contextPercent)}</Text>
-          <Text color="suggestion"> {formatTokens(m.contextTokens)}</Text>
-          <Text dimColor>/{formatTokens(m.contextWindow)}</Text>
-          <Text color={color} bold> ({m.contextPercent}%)</Text>
-        </Box>
-      )
+      gauges.push({
+        key: 'ctx',
+        name: 'ctx',
+        color,
+        body: (
+          <Box>
+            <Text color={color}>{bar(m.contextPercent)}</Text>
+            <Text color="suggestion"> {formatTokens(m.contextTokens)}</Text>
+            <Text dimColor>/{formatTokens(m.contextWindow)}</Text>
+            <Text color={color} bold> ({m.contextPercent}%)</Text>
+          </Box>
+        ),
+      })
+    }
+    for (const l of m.limits) {
+      const color = contextColor(l.percentUsed)
+      const resetIn = formatResetIn(l.resetsAt, t)
+      gauges.push({
+        key: `limit-${l.kind}`,
+        name: LIMIT_LABELS[l.kind] ?? l.kind,
+        color,
+        body: (
+          <Box>
+            <Text color={color}>{bar(Math.min(100, l.percentUsed))}</Text>
+            <Text color={color} bold> {Math.round(l.percentUsed)}%</Text>
+            {resetIn === null ? null : label(` · resets in ${resetIn}`)}
+          </Box>
+        ),
+      })
     }
 
     // Cache temperature
@@ -292,11 +349,25 @@ export const register: Register = (on, options) => {
       )
     }
 
+    // MCP servers: the ones called this session first, with their call counts.
+    const { servers, calls } = await read($, mcp)
+    const used = servers.filter(s => (calls[s] ?? 0) > 0).sort((a, b) => calls[b]! - calls[a]!)
+    const idle = servers.filter(s => (calls[s] ?? 0) === 0)
+    const mcpEntries = [
+      ...used.map(s => (
+        <Box key={`used-${s}`}>
+          <Text color="success">● {serverLabel(s)}</Text>
+          <Text color="suggestion" bold> ×{calls[s]}</Text>
+        </Box>
+      )),
+      ...idle.map(s => (
+        <Text key={`idle-${s}`} dimColor>○ {serverLabel(s)}</Text>
+      )),
+    ]
+
     const meterLine = (
       <Box>
         {modelPart}
-        {sep}
-        {contextPart}
         {sep}
         {cachePart}
         {sep}
@@ -306,50 +377,33 @@ export const register: Register = (on, options) => {
       </Box>
     )
 
-    // MCP servers: the ones called this session first, with their call counts.
-    const { servers, calls } = await read($, mcp)
-    const used = servers.filter(s => (calls[s] ?? 0) > 0).sort((a, b) => calls[b]! - calls[a]!)
-    const idle = servers.filter(s => (calls[s] ?? 0) === 0)
-    // Rate-limit windows: the 5-hour session, the week, a gateway's spend limit.
-    const limitsLine =
-      m.limits.length === 0 ? null : (
-        <Box flexWrap="wrap">
-          {m.limits.map((l, i) => {
-            const color = contextColor(l.percentUsed)
-            const resetIn = formatResetIn(l.resetsAt, t)
-            return (
-              <Box key={`limit-${l.kind}`}>
-                {i > 0 ? sep : null}
-                {label(`${LIMIT_LABELS[l.kind] ?? l.kind} `)}
-                <Text color={color}>{bar(Math.min(100, l.percentUsed))}</Text>
-                <Text color={color} bold> {Math.round(l.percentUsed)}%</Text>
-                {resetIn === null ? null : label(` · resets in ${resetIn}`)}
-              </Box>
-            )
-          })}
-        </Box>
-      )
+    // Every gauge side by side, each in its own cell.
+    const barsLine = (
+      <Box flexWrap="wrap">
+        {gauges.map(g =>
+          cell(
+            g.key,
+            g.color,
+            <Box>
+              {label(`${g.name} `)}
+              {g.body}
+            </Box>,
+          ),
+        )}
+      </Box>
+    )
 
     const mcpLine = (
-      <Box flexWrap="wrap">
-        {label('mcp ')}
-        {servers.length === 0 ? label('none connected') : null}
-        {used.map(s => (
-          <Box key={`used-${s}`}>
-            <Text color="success"> ● {serverLabel(s)}</Text>
-            <Text color="suggestion" bold> ×{calls[s]}</Text>
-          </Box>
-        ))}
-        {idle.map(s => (
-          <Text key={`idle-${s}`} dimColor> ○ {serverLabel(s)}</Text>
-        ))}
+      <Box flexWrap="wrap" columnGap={1}>
+        {label('mcp')}
+        {servers.length === 0 ? label('none connected') : mcpEntries}
       </Box>
     )
 
     return (
       <Box flexDirection="column">
         {meterLine}
-        {limitsLine}
+        {barsLine}
         {mcpLine}
         {below}
       </Box>
