@@ -34,8 +34,10 @@ const engine = { opened: [] as string[], closed: [] as string[], surfaces: ['ter
 
 // Stands in for the engine: a session on Opus 5.5 with a 200k window, then one turn.
 // `below` is what draws beneath the meter in the band (a survey, another mod's band).
-async function oneTurn($: Engine, on: On, below?: string) {
+// `setup` registers a test's own hooks beneath the plugin, before the engine is first called.
+async function oneTurn($: Engine, on: On, below?: string, setup?: (on: On) => void) {
   const clock = mock.clock(on, { now: 1_000_000 })
+  setup?.(on)
   on('ui.render', { component: 'AbovePrompt' }, ($, e) => {
     const { Box, Text } = $.ui.resolve(e)
     return below === undefined ? <Box key="below" /> : <Text key="below">{below}</Text>
@@ -54,6 +56,7 @@ async function oneTurn($: Engine, on: On, below?: string) {
   }))
   on('tool.call', async () => ({ result: 'ok', text: 'ok' }))
   on('session.start', async (_$, e) => ({ cwd: e.cwd }))
+  on('session.end', async (_$, e) => ({ sessionId: e.sessionId }))
   on('session.measure', async (_$, e) => ({ changed: e.changed }))
   on('turn.complete', async (_$, e) => ({ text: '', usage: e.usage }))
   on('turn.start', async (_$, e) => ({ turnId: e.turnId }))
@@ -250,4 +253,72 @@ test('the pane shows the cache as live while a turn runs', async ($, on) => {
   await $.turn.start({ text: 'hi', turnId: 't2' })
   const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
   expect(await textOf(ui)).toContain('cache ● live')
+})
+
+test("a subagent's turn does not leave the pane live", async ($, on) => {
+  await oneTurn($, on)
+  await $.turn.start({ text: 'child', turnId: 't3', agentId: 'sub-1' } as never)
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  expect(await textOf(ui)).not.toContain('live')
+  expect(await textOf(ui)).toContain('cache ● hot')
+})
+
+test('a denied MCP call is not counted', async ($, on) => {
+  await oneTurn($, on, undefined, on =>
+    on('tool.call', { tool: 'mcp__claude_ai_Gmail__search' }, async () => ({ deny: 'blocked' })),
+  )
+  await $.tool.call({ tool: 'mcp__claude_ai_Gmail__search', q: 'x' } as never)
+  await $.tool.call({ tool: 'mcp__claude_ai_Gmail__create_draft', to: 'y' } as never)
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await textOf(ui)).toContain('● Gmail ×1')
+})
+
+test("a gateway's spend limit alone is not a subscription", async ($, on) => {
+  await oneTurn($, on)
+  await $.session.measure({
+    context: { tokens: 42_000, window: 200_000, percent: 21 },
+    rateLimits: [{ kind: 'spend_limit', percentUsed: 12 }],
+    changed: ['rateLimits'],
+  })
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  const text = await textOf(ui)
+  expect(text).toContain('spend █░░░░░░░░░ 12%')
+  expect(text).not.toContain('(API est)')
+  expect(text).toContain('~$1.23')
+})
+
+test('the limit bars leave when the windows leave', async ($, on) => {
+  await oneTurn($, on)
+  const measure = (rateLimits: { kind: string; percentUsed: number }[]) =>
+    $.session.measure({
+      context: { tokens: 42_000, window: 200_000, percent: 21 },
+      rateLimits,
+      changed: ['rateLimits'],
+    })
+  await measure([{ kind: 'five_hour', percentUsed: 34.5 }])
+  let ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await textOf(ui)).toContain('session ███░░░░░░░ 35%')
+  expect(await textOf(ui)).toContain('(API est)')
+  await ui.unmount()
+
+  await measure([])
+  ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  const text = await textOf(ui)
+  expect(text).not.toContain('session ')
+  expect(text).not.toContain('(API est)')
+})
+
+test('/clear starts the cache, the fill and the call counts over', async ($, on) => {
+  await oneTurn($, on)
+  await $.tool.call({ tool: 'mcp__claude_ai_Gmail__search', q: 'x' } as never)
+  await $.session.end({ reason: 'clear', sessionId: 's1', resume: { id: 's1' } })
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  const text = await textOf(ui)
+  expect(text).toContain('cache ○ empty')
+  expect(text).toContain('0/200k')
+  expect(text).toContain('○ Gmail')
+  expect(text).toContain('effort high')
 })

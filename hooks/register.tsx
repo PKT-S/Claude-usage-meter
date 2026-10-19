@@ -33,7 +33,8 @@ const PANE_SURFACES: ReadonlySet<string> = new Set(['vscode', 'mobile'])
 const MINUTE = 60_000
 
 function formatTokens(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`
+  // 999,500 and up round to 1000k, so they read as millions.
+  if (n >= 999_500) return `${(n / 1_000_000).toFixed(2)}M`
   if (n >= 10_000) return `${Math.round(n / 1000)}k`
   if (n >= 1000) return `${(n / 1000).toFixed(1)}k`
   return String(n)
@@ -48,6 +49,21 @@ function mcpServerOf(tool: string): string | null {
 /** `claude_ai_Claude_Docs` -> `Claude Docs`, `claude-in-chrome` stays. */
 function serverLabel(server: string): string {
   return server.replace(/^claude_ai_/, '').replace(/_/g, ' ')
+}
+
+// When the cache countdown ends (ms since the epoch; 0 while none runs): a
+// mirror of the meter, so an idle tick reads no state. Module state is lost
+// on a reload, and `session.start` runs again then and re-arms it.
+let countingUntil = 0
+
+async function armCountdown($: EngineInterface, ttlFor: (m: Meter) => number): Promise<void> {
+  const m = await read($, meter)
+  countingUntil = m.lastResponseAt === null ? 0 : m.lastResponseAt + ttlFor(m) + 2000
+}
+
+/** A refused open (a narrow terminal, no surface that places panes) is not an error. */
+function openPane($: EngineInterface): void {
+  void $.ui.open(PANE_ARGS).catch(() => undefined)
 }
 
 async function refreshServers($: EngineInterface): Promise<void> {
@@ -77,6 +93,13 @@ const LIMIT_LABELS: Record<string, string> = {
   five_hour: 'session',
   seven_day: 'week',
   spend_limit: 'spend',
+}
+
+/** The windows only a subscription has; a gateway's `spend_limit` bills per token. */
+const SUBSCRIPTION_WINDOWS: ReadonlySet<string> = new Set(['five_hour', 'seven_day'])
+
+function isSubscriptionFrom(limits: readonly { kind: string }[]): boolean {
+  return limits.some(l => SUBSCRIPTION_WINDOWS.has(l.kind))
 }
 
 /** Time until an ISO timestamp, coarse: `2h 10m`, `3d 4h`, `45m`. */
@@ -339,22 +362,25 @@ export const register: Register = (on, options) => {
       contextWindow: usage.context.window,
       contextPercent: usage.context.percent ?? null,
       costUsd: usage.cost?.usd ?? null,
-      isSubscription: usage.rateLimits.length > 0,
-      limits: usage.rateLimits.map(l => ({ ...l })),
+      isSubscription: m.isSubscription || isSubscriptionFrom(usage.rateLimits),
+      limits: usage.rateLimits.length > 0 ? usage.rateLimits.map(l => ({ ...l })) : m.limits,
     }))
     await refreshServers($)
     await $.command.register({ name: 'meter', description: 'Show the usage meter in a pane' })
-    if (e.surface !== null && PANE_SURFACES.has(e.surface)) void $.ui.open(PANE_ARGS)
+    if (e.surface !== null && PANE_SURFACES.has(e.surface)) openPane($)
     const startedAt = await $.clock.now()
     await update($, now, () => startedAt)
+    await armCountdown($, ttlFor)
 
     // Tick every second while a cache countdown runs, else once a minute
-    // for the rate-limit reset times.
+    // for the rate-limit reset times; an idle tick costs no engine call.
+    let idleTicks = 0
     $.clock.every(1000, async () => {
-      const m = await read($, meter)
+      const isCounting = countingUntil > 0
+      if (!isCounting && ++idleTicks < 60) return
+      idleTicks = 0
       const t = await $.clock.now()
-      const isCounting = m.lastResponseAt !== null && t - m.lastResponseAt <= ttlFor(m) + 2000
-      if (!isCounting && t - (await read($, now)) < MINUTE) return
+      if (isCounting && t > countingUntil) countingUntil = 0
       await update($, now, () => t)
     })
 
@@ -362,20 +388,29 @@ export const register: Register = (on, options) => {
   })
 
   on('session.measure', async ($, e, next) => {
-    await update($, meter, m => ({
-      ...m,
-      contextTokens: e.context.tokens ?? null,
-      contextWindow: e.context.window,
-      contextPercent: e.context.percent ?? null,
-      costUsd: e.cost?.usd ?? m.costUsd,
-      isSubscription: m.isSubscription || e.rateLimits.length > 0,
-      limits: e.rateLimits.length > 0 ? e.rateLimits.map(l => ({ ...l })) : m.limits,
-    }))
+    // `rateLimits` is the full current list; `changed` names it when a window
+    // appeared, moved or left, so an empty list then means the windows are gone.
+    const limitsKnown = e.changed.includes('rateLimits') || e.rateLimits.length > 0
+    await update($, meter, m => {
+      const limits = limitsKnown ? e.rateLimits.map(l => ({ ...l })) : m.limits
+      return {
+        ...m,
+        contextTokens: e.context.tokens ?? null,
+        contextWindow: e.context.window,
+        contextPercent: e.context.percent ?? null,
+        costUsd: e.cost?.usd ?? m.costUsd,
+        isSubscription: limitsKnown ? isSubscriptionFrom(limits) : m.isSubscription,
+        limits,
+      }
+    })
+    if (limitsKnown) await armCountdown($, ttlFor)
     return next(e)
   })
 
+  // Only the main loop's turn: a subagent's would otherwise leave `working` set
+  // when it starts after the main turn completed.
   on('turn.start', async ($, e, next) => {
-    await update($, working, () => true)
+    if (e.agentId === undefined) await update($, working, () => true)
     return next(e)
   })
 
@@ -398,6 +433,7 @@ export const register: Register = (on, options) => {
         : m.lastTurn,
     }))
     await update($, now, () => t)
+    await armCountdown($, ttlFor)
     await refreshServers($)
     return next(e)
   })
@@ -411,22 +447,35 @@ export const register: Register = (on, options) => {
     return yield* next(e)
   })
 
+  // Counted once the call has run: one a hook beneath denies never reached the server.
   on('tool.call', async ($, e, next) => {
+    const result = await next(e)
     const server = mcpServerOf(e.tool)
-    if (server !== null) {
+    if (server !== null && result.deny === undefined) {
       await update($, mcp, u => ({
         servers: u.servers.includes(server) ? u.servers : [...u.servers, server].sort(),
         calls: { ...u.calls, [server]: (u.calls[server] ?? 0) + 1 },
       }))
     }
-    return next(e)
+    return result
   })
 
+  // A /clear ends the conversation and no `session.start` follows: the cache,
+  // the last turn, the window fill and the call counts start over. The effort
+  // setting and the account's limits outlive it; the cost total refreshes on
+  // the next measurement.
   on('session.end', async ($, e, next) => {
     if (e.reason === 'clear') {
-      await update($, meter, m => ({ ...m, lastResponseAt: null, lastTurn: null }))
+      await update($, meter, m => ({
+        ...m,
+        lastResponseAt: null,
+        lastTurn: null,
+        contextTokens: null,
+        contextPercent: null,
+      }))
       await update($, mcp, u => ({ ...u, calls: {} }))
       await update($, working, () => false)
+      countingUntil = 0
     }
     return next(e)
   })
@@ -464,7 +513,7 @@ export const register: Register = (on, options) => {
 
   on('session.attach', async ($, e, next) => {
     const attached = await next(e)
-    if (PANE_SURFACES.has(e.surface)) void $.ui.open(PANE_ARGS)
+    if (PANE_SURFACES.has(e.surface)) openPane($)
     return attached
   })
 
