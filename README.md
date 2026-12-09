@@ -19,17 +19,33 @@ The desktop app sets the band in proportional type, where bordered cells of uneq
 
 ## Install
 
-At a Claude Code prompt:
+At the prompt of a terminal session:
 
 ```
 /plugin install usage-meter --marketplace PKT-S/Claude-usage-meter
 ```
 
-Answer `y` to add the marketplace and pick the user scope: it then shows in every session.
+Or from a shell:
+
+```
+claude plugin install usage-meter --marketplace PKT-S/Claude-usage-meter
+```
+
+Answer `y` to add the marketplace and pick the user scope: it then shows in every session, the ones the desktop app starts for its Code tab included.
+
+### Desktop app
+
+`/plugin` does not run in the desktop app. Either install from a terminal as above, at the user scope, or in the app:
+
+1. Click **+** next to the prompt box, then **Plugins**.
+2. **Add marketplace** with `PKT-S/Claude-usage-meter`.
+3. **Add plugin**.
+
+The meter shows in sessions started after the install.
 
 ## Settings
 
-Set with `/plugin configure usage-meter@usage-meter`.
+Set with `/plugin configure usage-meter@usage-meter`, in a terminal session.
 
 | `contextAlerts` | |
 | --- | --- |
