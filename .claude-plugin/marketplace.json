@@ -7,7 +7,7 @@
     {
       "name": "usage-meter",
       "source": "./",
-      "description": "A live band above the prompt: model and effort, context window, prompt-cache temperature, estimated API cost, last-turn tokens and MCP servers in use.",
+      "description": "A live band above the prompt: model and effort, context window with compaction alerts, prompt-cache temperature, estimated API cost, last-turn tokens and MCP servers in use.",
       "author": {
         "name": "BastianEG34"
       }

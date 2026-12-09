@@ -1,12 +1,18 @@
 {
   "name": "usage-meter",
-  "version": "0.4.1",
-  "description": "A live band above the prompt: model and effort, context window, prompt-cache temperature, estimated API cost, last-turn tokens and MCP servers in use.",
+  "version": "0.5.0",
+  "description": "A live band above the prompt: model and effort, context window with compaction alerts, prompt-cache temperature, estimated API cost, last-turn tokens and MCP servers in use.",
   "author": {
     "name": "BastianEG34"
   },
   "types": "./types/index.d.ts",
   "userConfig": {
+    "contextAlerts": {
+      "type": "boolean",
+      "title": "Context alerts",
+      "description": "Toast when the context window crosses 25, 50, 75 and 100%, and offer to /compact from the meter.",
+      "default": true
+    },
     "cacheTtl": {
       "type": "string",
       "title": "Prompt cache TTL",

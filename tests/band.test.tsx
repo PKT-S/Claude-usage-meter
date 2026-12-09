@@ -7,6 +7,7 @@ const BAND = {
   component: 'AbovePrompt',
   props: {
     hasSurvey: false,
+    isCollapsed: false,
     isWorking: false,
     maxRows: 10,
     bodyColumns: 200,
@@ -30,12 +31,28 @@ const PANE = {
 } as const
 
 // What the engine was asked about panes, and the surfaces it draws on.
-const engine = { opened: [] as string[], closed: [] as string[], surfaces: ['terminal'] as RenderSurface[] }
+const engine = {
+  opened: [] as string[],
+  closed: [] as string[],
+  surfaces: ['terminal'] as RenderSurface[],
+  toasts: [] as string[],
+  compactions: 0,
+}
 
 // Stands in for the engine: a session on Opus 5.5 with a 200k window, then one turn.
 // `below` is what draws beneath the meter in the band (a survey, another mod's band).
 // `setup` registers a test's own hooks beneath the plugin, before the engine is first called.
-async function oneTurn($: Engine, on: On, below?: string, setup?: (on: On) => void) {
+// `tools` stands in for the session's tool list.
+type Tool = { name: string; description: string; mcp: boolean }
+const TOOLS: Tool[] = [
+  { name: 'Read', description: 'Reads a file.', mcp: false },
+  { name: 'mcp__claude_ai_Gmail__create_draft', description: 'Drafts.', mcp: true },
+  { name: 'mcp__claude_ai_Gmail__search', description: 'Searches.', mcp: true },
+  { name: 'mcp__claude-in-chrome__navigate', description: 'Navigates.', mcp: true },
+]
+const mcpTool = (server: string): Tool => ({ name: `mcp__${server}__run`, description: 'Runs.', mcp: true })
+
+async function oneTurn($: Engine, on: On, below?: string, setup?: (on: On) => void, tools: Tool[] = TOOLS) {
   const clock = mock.clock(on, { now: 1_000_000 })
   setup?.(on)
   on('ui.render', { component: 'AbovePrompt' }, ($, e) => {
@@ -46,17 +63,20 @@ async function oneTurn($: Engine, on: On, below?: string, setup?: (on: On) => vo
   on('session.usage', async () => ({
     value: { startedAt: 0, context: { window: 200_000 }, rateLimits: [], cost: { usd: 0 } },
   }))
-  on('tool.list', async () => ({
-    value: [
-      { name: 'Read', description: 'Reads a file.', mcp: false },
-      { name: 'mcp__claude_ai_Gmail__create_draft', description: 'Drafts.', mcp: true },
-      { name: 'mcp__claude_ai_Gmail__search', description: 'Searches.', mcp: true },
-      { name: 'mcp__claude-in-chrome__navigate', description: 'Navigates.', mcp: true },
-    ],
-  }))
+  on('tool.list', async () => ({ value: tools }))
   on('tool.call', async () => ({ result: 'ok', text: 'ok' }))
   on('session.start', async (_$, e) => ({ cwd: e.cwd }))
   on('session.end', async (_$, e) => ({ sessionId: e.sessionId }))
+  engine.toasts = []
+  on('ui.toast', async (_$, e) => {
+    engine.toasts.push(e.text)
+    return { value: undefined }
+  })
+  engine.compactions = 0
+  on('session.compact', async (_$, e) => {
+    engine.compactions += 1
+    return { messages: [{ role: 'assistant', text: 'summary', toolUses: [] }] }
+  })
   on('session.measure', async (_$, e) => ({ changed: e.changed }))
   on('turn.complete', async (_$, e) => ({ text: '', usage: e.usage }))
   on('turn.start', async (_$, e) => ({ turnId: e.turnId }))
@@ -122,9 +142,10 @@ test('shows model, context, cost and a hot cache on every surface', async ($, on
     const ui = await $.ui.mount({ ...BAND, surface })
     const text = await textOf(ui)
     expect(text).toContain('Opus 5.5 · effort high')
-    expect(text).toContain('42k/200k (21%)')
+    // The desktop app sets the figure in a column of its own, before the tokens.
+    expect(text).toContain(surface === 'terminal' ? '42k/200k (21%)' : '21%42k/200k')
     expect(text).toContain('~$1.23')
-    expect(text).toContain('cache ● hot 4:00')
+    expect(text).toContain(surface === 'terminal' ? 'cache ● hot 4:00' : 'cache● hot 4m')
     expect(text).toContain('90% cached')
     await ui.unmount()
   }
@@ -206,14 +227,134 @@ test('draws a bar for each rate-limit window with its reset time', async ($, on)
     changed: ['rateLimits'],
   })
 
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  const text = await textOf(ui)
+  // The mark stands where an even spend would: 2h50m into the 5 hours, 3d20h into the week.
+  expect(text).toContain('session ███░░│░░░░ 35% · resets in 2h 10m')
+  expect(text).toContain('week █████│███░ 85% · resets in 3d 4h')
+  expect(text).toContain('(API est)')
+})
+
+test('a window with no known end or length carries no pace mark', async ($, on) => {
+  await oneTurn($, on)
+  const at = (ms: number) => new Date(1_000_000 + ms).toISOString()
+  await $.session.measure({
+    context: { tokens: 42_000, window: 200_000, percent: 21 },
+    rateLimits: [
+      { kind: 'five_hour', percentUsed: 34.5 },
+      // Further off than the window is long: not a reading to draw a mark from.
+      { kind: 'seven_day', percentUsed: 50, resetsAt: at(9 * 24 * 3_600_000) },
+      { kind: 'spend_limit', percentUsed: 12, resetsAt: at(3_600_000) },
+    ],
+    changed: ['rateLimits'],
+  })
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  const text = await textOf(ui)
+  expect(text).toContain('session ███░░░░░░░ 35%')
+  expect(text).toContain('week █████░░░░░ 50%')
+  expect(text).toContain('spend █░░░░░░░░░ 12%')
+  expect(text).not.toContain('│░')
+  await ui.unmount()
+
+  const desktop = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  const bars = (await desktop.findAll({ type: 'Svg' })).map(b => b.props)
+  expect(bars.map(b => b.alt)).toEqual(['ctx 21%', 'session 35%', 'week 50%', 'spend 12%'])
+  expect(bars.some(b => String(b.source).includes('<rect x='))).toBe(false)
+})
+
+test('the desktop app draws two blocks of rows, the gauges with slim vector bars', async ($, on) => {
+  await oneTurn($, on)
+  const at = (ms: number) => new Date(1_000_000 + ms).toISOString()
+  await $.session.measure({
+    context: { tokens: 42_000, window: 200_000, percent: 21 },
+    rateLimits: [
+      { kind: 'five_hour', percentUsed: 34.5, resetsAt: at((2 * 60 + 10) * 60_000) },
+      { kind: 'seven_day', percentUsed: 120 },
+    ],
+    changed: ['rateLimits'],
+  })
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  const text = await textOf(ui)
+  expect(text).not.toContain('█')
+  expect(text).not.toContain('░')
+  // The model and the last turn, then the gauges, then the cache, the cost and the MCP servers.
+  expect(text).toContain('Opus 5.5 · effort highlast: 10k in (90% cached, 0 written) · 500 outctx21%42k/200k')
+  expect(text).toContain('session35%resets in 2h 10m')
+  expect(text).toContain('week120%cache● hot 60mcost~$1.23 (API est)mcp○ claude-in-chrome○ Gmail')
+
+  const bars = (await ui.findAll({ type: 'Svg' })).map(b => b.props)
+  expect(bars.map(b => b.alt)).toEqual(['ctx 21%', 'session 35%, 57% of the window gone', 'week 120%'])
+  // The pace mark: two pixels at 57% of the 180, on the session's bar alone.
+  expect(bars.map(b => /<rect x="(\d+)" width="2"/.exec(String(b.source))?.[1])).toEqual([undefined, '101', undefined])
+  const fillOf = (source: unknown) => /.*<rect width="(\d+)" [^>]*fill="(#[0-9a-f]{6})"\/>/.exec(String(source))?.slice(1)
+  expect(fillOf(bars[0]?.source)).toEqual(['38', '#4eba65'])
+  expect(fillOf(bars[1]?.source)).toEqual(['62', '#4eba65'])
+  // Past the limit, the bar is full, never wider than its track.
+  expect(fillOf(bars[2]?.source)).toEqual(['180', '#ff6b80'])
+  expect(bars.every(b => b.width === 180 && b.height === 14)).toBe(true)
+  // One row to a gauge and to a figure, none in a bordered cell.
+  for (const key of ['row-ctx', 'row-limit-five_hour', 'row-limit-seven_day', 'row-cache', 'row-cost', 'row-mcp']) {
+    expect(await ui.find({ type: 'Box', key })).toBeDefined()
+  }
+  expect((await ui.findAll({ type: 'Box' })).filter(b => b.props.borderStyle !== undefined)).toEqual([])
+  await ui.unmount()
+
+  // The pane on the desktop app (/meter) draws the same way; the terminal's keeps the characters.
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await textOf(pane)).not.toContain('█')
+  await pane.unmount()
+  const inline = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await textOf(inline)).toContain('██░░░░░░░░')
+})
+
+test('up to six idle MCP servers are named, an id by its first group', async ($, on) => {
+  const id = (n: number) => `${String(n).padStart(8, '0')}-abc5-48f2-89f8-72d998688ba4`
+  await oneTurn($, on, undefined, undefined, [
+    ...Array.from({ length: 5 }, (_, n) => mcpTool(id(n))),
+    mcpTool('ccd_session'),
+    mcpTool('claude_ai_Gmail'),
+    mcpTool('atlassian'),
+  ])
+  await $.tool.call({ tool: `mcp__${id(3)}__run` } as never)
+  await $.tool.call({ tool: 'mcp__claude_ai_Gmail__run', q: 'x' } as never)
+  await $.tool.call({ tool: 'mcp__claude_ai_Gmail__run', q: 'y' } as never)
+
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...BAND, surface })
     const text = await textOf(ui)
-    expect(text).toContain('session ███░░░░░░░ 35% · resets in 2h 10m')
-    expect(text).toContain('week █████████░ 85% · resets in 3d 4h')
-    expect(text).toContain('(API est)')
+    expect(text).toContain('● Gmail ×2')
+    expect(text).toContain('● 00000003… ×1')
+    expect(text).toContain('○ 00000000…')
+    expect(text).toContain('○ ccd session')
+    expect(text).not.toContain('idle')
+    expect(text).not.toContain(id(0))
     await ui.unmount()
   }
+})
+
+test('past six idle MCP servers the meter shows their count, in the band and the pane', async ($, on) => {
+  await oneTurn(
+    $,
+    on,
+    undefined,
+    undefined,
+    Array.from({ length: 9 }, (_, n) => mcpTool(`server${n}`)),
+  )
+  await $.tool.call({ tool: 'mcp__server4__run' } as never)
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...BAND, surface })
+    const text = await textOf(ui)
+    expect(text).toContain('● server4 ×1')
+    expect(text).toContain('○ 8 idle')
+    expect(text).not.toContain('server0')
+    await ui.unmount()
+  }
+
+  const pane = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  expect(await textOf(pane)).toContain('○ 8 idle')
 })
 
 test('VS Code and the phone get the meter as a pane while attached', async ($, on) => {
@@ -228,8 +369,9 @@ test('VS Code and the phone get the meter as a pane while attached', async ($, o
     const ui = await $.ui.mount({ ...PANE, surface })
     const text = await textOf(ui)
     expect(text).toContain('Opus 5.5 · effort high')
-    expect(text).toContain('42k/200k (21%)')
-    expect(text).toContain('cache ● hot 5:00')
+    expect(text).toContain('ctx21%42k/200k')
+    expect(text).toContain('cache● hot 5m')
+    expect((await ui.findAll({ type: 'Svg' })).map(b => b.props.alt)).toEqual(['ctx 21%'])
     await ui.unmount()
   }
 
@@ -252,7 +394,10 @@ test('the pane shows the cache as live while a turn runs', async ($, on) => {
   await oneTurn($, on)
   await $.turn.start({ text: 'hi', turnId: 't2' })
   const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
-  expect(await textOf(ui)).toContain('cache ● live')
+  expect(await textOf(ui)).toContain('cache● live')
+  await ui.unmount()
+  const inline = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await textOf(inline)).toContain('cache ● live')
 })
 
 test("a subagent's turn does not leave the pane live", async ($, on) => {
@@ -260,7 +405,7 @@ test("a subagent's turn does not leave the pane live", async ($, on) => {
   await $.turn.start({ text: 'child', turnId: 't3', agentId: 'sub-1' } as never)
   const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
   expect(await textOf(ui)).not.toContain('live')
-  expect(await textOf(ui)).toContain('cache ● hot')
+  expect(await textOf(ui)).toContain('cache● hot')
 })
 
 test('a denied MCP call is not counted', async ($, on) => {
@@ -272,6 +417,54 @@ test('a denied MCP call is not counted', async ($, on) => {
 
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
   expect(await textOf(ui)).toContain('● Gmail ×1')
+})
+
+test('with no terminal attached the countdown is redrawn by the minute, by the second in its last', async ($, on) => {
+  const clock = await oneTurn($, on)
+  engine.surfaces = ['desktop']
+  await $.session.attach({ surface: 'desktop', clientId: 'app' })
+
+  // 90 seconds of the 5 minutes gone. The one redraw was when 4:00 turned to 3:59,
+  // so a surface that draws seconds would show that reading, not 3:30.
+  await clock.advance(90_000)
+  let ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await textOf(ui)).toContain('cache● hot 3m')
+  await ui.unmount()
+  let stale = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await textOf(stale)).toContain('cache ● hot 3:59')
+  await stale.unmount()
+
+  // In the last minute every second is drawn.
+  await clock.advance(165_000)
+  ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await textOf(ui)).toContain('cache◐ warm 0:45')
+  await ui.unmount()
+
+  await clock.advance(50_000)
+  ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await textOf(ui)).toContain('cache❄ cold')
+  await ui.unmount()
+
+  // A terminal attaches: every second again.
+  await $.turn.complete({
+    reason: 'answer',
+    answer: 'done',
+    durationMs: 1000,
+    isAborted: false,
+    turnId: 't2',
+    usage: {
+      model: 'claude-opus-5-5',
+      input_tokens: 1000,
+      cache_read_input_tokens: 9000,
+      cache_creation_input_tokens: 0,
+      output_tokens: 500,
+    },
+  })
+  engine.surfaces = ['desktop', 'terminal']
+  await $.session.attach({ surface: 'terminal', clientId: 'tty' })
+  await clock.advance(30_000)
+  stale = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await textOf(stale)).toContain('cache ● hot 4:30')
 })
 
 test("a gateway's spend limit alone is not a subscription", async ($, on) => {
@@ -321,4 +514,99 @@ test('/clear starts the cache, the fill and the call counts over', async ($, on)
   expect(text).toContain('0/200k')
   expect(text).toContain('○ Gmail')
   expect(text).toContain('effort high')
+})
+
+// A measurement of the context fill alone.
+const fill = ($: Engine, percent: number) =>
+  $.session.measure({
+    context: { tokens: percent * 2000, window: 200_000, percent },
+    rateLimits: [],
+    changed: ['context'],
+  })
+
+test('crossing a context threshold toasts once and offers to compact', async ($, on) => {
+  await oneTurn($, on)
+  expect(engine.toasts).toEqual([])
+
+  await fill($, 52)
+  expect(engine.toasts).toEqual(['Context window at 52%: press Compact in the meter, or run /compact'])
+  let ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  let text = await textOf(ui)
+  expect(text).toContain('⚠ context 52%')
+  expect(text).toContain('compact now?')
+  await ui.press({ key: 'later' })
+  expect(await textOf(ui)).not.toContain('compact now?')
+  await ui.unmount()
+
+  // Still in the same band: no second prompt.
+  await fill($, 60)
+  ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await textOf(ui)).not.toContain('compact now?')
+  expect(engine.toasts.length).toBe(1)
+  await ui.unmount()
+
+  // The next threshold: prompted again.
+  await fill($, 76)
+  ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await textOf(ui)).toContain('⚠ context 76%')
+  expect(engine.toasts.length).toBe(2)
+})
+
+test('Compact runs the compaction and the thresholds re-arm once the fill drops', async ($, on) => {
+  await oneTurn($, on)
+  await fill($, 30)
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...BAND, surface })
+    expect(await textOf(ui)).toContain('compact now?')
+    await ui.unmount()
+  }
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  await ui.press({ key: 'compact' })
+  expect(engine.compactions).toBe(1)
+  expect(await textOf(ui)).not.toContain('compact now?')
+  await ui.unmount()
+
+  await fill($, 8)
+  await fill($, 27)
+  const again = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await textOf(again)).toContain('⚠ context 27%')
+  expect(engine.toasts.length).toBe(2)
+})
+
+test('the pane carries the compact row too', async ($, on) => {
+  await oneTurn($, on)
+  await fill($, 80)
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  expect(await textOf(ui)).toContain('⚠ context 80%')
+  await ui.press({ key: 'compact' })
+  expect(engine.compactions).toBe(1)
+})
+
+test('contextAlerts off: no toast and no row', { options: { contextAlerts: false } }, async ($, on) => {
+  await oneTurn($, on)
+  await fill($, 90)
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await textOf(ui)).not.toContain('compact now?')
+  expect(engine.toasts).toEqual([])
+})
+
+test('/meter alert <percent> simulates a fill and the next measurement corrects it', async ($, on) => {
+  await oneTurn($, on)
+  const ran = await $.command.run({ command: 'meter', args: 'alert 25' } as never)
+  expect(JSON.stringify(ran)).toContain('Pretending the context window is at 25%')
+  expect(engine.opened).toEqual([])
+  expect(engine.toasts.length).toBe(1)
+
+  let ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  let text = await textOf(ui)
+  expect(text).toContain('⚠ context 25%')
+  expect(text).toContain('50k/200k (25%)')
+  await ui.unmount()
+
+  await fill($, 20)
+  ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  text = await textOf(ui)
+  expect(text).not.toContain('compact now?')
+  expect(text).toContain('40k/200k (20%)')
 })

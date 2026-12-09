@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
-import type { ElementTable, EngineInterface, Register, RenderChildren, RenderElement } from 'claude-code'
+import type { Elements, ElementTable, EngineInterface, Register, RenderChildren, RenderElement } from 'claude-code'
 
-import type { McpUsage, Meter } from '../types'
+import type { ContextAlert, McpUsage, Meter } from '../types'
 
 const EMPTY: Meter = {
   model: null,
@@ -24,13 +24,41 @@ const mcp = atom({ plugin: 'usage-meter', key: 'mcp' } as const, NO_MCP)
 const working = atom({ plugin: 'usage-meter', key: 'working' } as const, false)
 /** The person opened the pane with /meter, so it stays when the app that wanted it leaves. */
 const paneAsked = atom({ plugin: 'usage-meter', key: 'paneAsked' } as const, false)
+const NO_ALERT: ContextAlert = { pending: null, reached: 0 }
+/** The context-fill prompt: shown when the fill crosses a threshold, until answered or the fill drops. */
+const alert = atom({ plugin: 'usage-meter', key: 'alert' } as const, NO_ALERT)
+
+/** Context-window fills that raise a toast and the "compact?" row, in percent. */
+const ALERT_THRESHOLDS: readonly number[] = [25, 50, 75, 100]
+
+/** The highest threshold at or under `percent`; 0 under the first. */
+function highestCrossed(percent: number | null): number {
+  let top = 0
+  for (const t of ALERT_THRESHOLDS) if (percent !== null && percent >= t) top = t
+  return top
+}
 
 const PANE = 'usage-meter'
 const PANE_ARGS = { id: PANE, title: 'Usage meter', rows: 4 }
 /** Surfaces that draw panes but no band above the prompt. */
 const PANE_SURFACES: ReadonlySet<string> = new Set(['vscode', 'mobile'])
 
+/**
+ * How a surface draws the meter: `cells` on the terminal's monospaced grid,
+ * `graphical` on the surfaces that draw vectors (the desktop app's band, the
+ * VS Code and phone pane), where block characters can come out uneven.
+ */
+type Layout = 'cells' | 'graphical'
+
+const GRAPHICAL_SURFACES: ReadonlySet<string> = new Set(['desktop', 'vscode', 'mobile'])
+
+function layoutFor(surface: string | null | undefined): Layout {
+  return typeof surface === 'string' && GRAPHICAL_SURFACES.has(surface) ? 'graphical' : 'cells'
+}
+
 const MINUTE = 60_000
+/** Past the cache's end the countdown runs this much longer, so `cold` is drawn before the ticks slow. */
+const EXPIRY_GRACE = 2000
 
 function formatTokens(n: number): string {
   // 999,500 and up round to 1000k, so they read as millions.
@@ -46,10 +74,17 @@ function mcpServerOf(tool: string): string | null {
   return match?.[1] ?? null
 }
 
-/** `claude_ai_Claude_Docs` -> `Claude Docs`, `claude-in-chrome` stays. */
+/** The desktop app's connectors carry an id for a name: `08a16da6-abc5-48f2-89f8-72d998688ba4`. */
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/** `claude_ai_Claude_Docs` -> `Claude Docs`, `claude-in-chrome` stays, an id is cut to its first group: `08a16da6…`. */
 function serverLabel(server: string): string {
+  if (UUID.test(server)) return `${server.slice(0, 8)}…`
   return server.replace(/^claude_ai_/, '').replace(/_/g, ' ')
 }
+
+/** Idle servers the meter names; past this many it counts them instead. */
+const IDLE_NAMED = 6
 
 // When the cache countdown ends (ms since the epoch; 0 while none runs): a
 // mirror of the meter, so an idle tick reads no state. Module state is lost
@@ -58,12 +93,65 @@ let countingUntil = 0
 
 async function armCountdown($: EngineInterface, ttlFor: (m: Meter) => number): Promise<void> {
   const m = await read($, meter)
-  countingUntil = m.lastResponseAt === null ? 0 : m.lastResponseAt + ttlFor(m) + 2000
+  countingUntil = m.lastResponseAt === null ? 0 : m.lastResponseAt + ttlFor(m) + EXPIRY_GRACE
+}
+
+// Whether a surface that draws the countdown's seconds is attached: the cells
+// layout does, the graphical one draws minutes until the last. A mirror, as
+// `countingUntil`: an attach, a detach and `session.start` set it again.
+let showsSeconds = true
+
+async function refreshTickRate($: EngineInterface, also?: string | null): Promise<void> {
+  try {
+    const surfaces: (string | null | undefined)[] = [also, ...(await $.session.surfaces())]
+    showsSeconds = surfaces.some(s => typeof s === 'string' && layoutFor(s) === 'cells')
+  } catch {
+    showsSeconds = true
+  }
 }
 
 /** A refused open (a narrow terminal, no surface that places panes) is not an error. */
 function openPane($: EngineInterface): void {
   void $.ui.open(PANE_ARGS).catch(() => undefined)
+}
+
+/** What the "compact?" row's buttons do; null while no prompt shows. */
+type AlertActions = { percent: number | null; compact: () => void; later: () => void } | null
+
+/** The "compact?" row's Compact: the same call `/compact` makes. It rejects while a turn runs. */
+async function compactNow($: EngineInterface): Promise<void> {
+  await update($, alert, a => ({ ...a, pending: null }))
+  try {
+    const done = await $.session.compact()
+    if (done.skip !== undefined) $.ui.toast(`Compaction skipped: ${done.skip}`)
+  } catch (err) {
+    $.ui.toast(`Could not compact: ${err instanceof Error ? err.message : String(err)}`)
+    // Offer again: the person can press it once the turn is over.
+    await update($, alert, a => ({ ...a, pending: a.reached > 0 ? a.reached : null }))
+  }
+}
+
+function dismissAlert($: EngineInterface): void {
+  void update($, alert, a => ({ ...a, pending: null }))
+}
+
+/** The "compact?" row's buttons, for a drawing: null while nothing is pending. */
+function alertActionsFor($: EngineInterface, m: Meter, a: ContextAlert): AlertActions {
+  if (a.pending === null) return null
+  return { percent: m.contextPercent, compact: () => void compactNow($), later: () => dismissAlert($) }
+}
+
+/** The fill is at or past a threshold: say so once per crossing, and raise the row. */
+async function checkContextAlert($: EngineInterface, percent: number | null): Promise<void> {
+  const top = highestCrossed(percent)
+  const before = await read($, alert)
+  if (top > before.reached) {
+    await update($, alert, () => ({ pending: top, reached: top }))
+    $.ui.toast(`Context window at ${percent}%: press Compact in the meter, or run /compact`)
+  } else if (top < before.reached) {
+    // The fill dropped (a compaction, a clear): arm the thresholds above it again.
+    await update($, alert, () => ({ pending: null, reached: top }))
+  }
 }
 
 async function refreshServers($: EngineInterface): Promise<void> {
@@ -84,8 +172,88 @@ function formatCountdown(ms: number): string {
   return `${minutes}:${seconds}`
 }
 
-function bar(percent: number, cells = 10): string {
-  const filled = Math.min(cells, Math.round((percent / 100) * cells))
+/** Whole minutes (`59m`) until the last one, then as `formatCountdown`: redrawn once a minute, not a second. */
+function formatCountdownCoarse(ms: number): string {
+  return ms >= MINUTE ? `${Math.floor(ms / MINUTE)}m` : formatCountdown(ms)
+}
+
+/** How long the windows with a known length last. */
+const WINDOW_MS: Record<string, number> = {
+  five_hour: 5 * 60 * MINUTE,
+  seven_day: 7 * 24 * 60 * MINUTE,
+}
+
+/**
+ * The share of a rate-limit window already gone, 0 to 100: where the bar would
+ * stand if the limit were spent evenly. Null where the window's length or its
+ * end is unknown, or the two do not agree.
+ */
+function pacePercent(kind: string, resetsAt: string | undefined, t: number): number | null {
+  const length = WINDOW_MS[kind]
+  if (length === undefined || resetsAt === undefined) return null
+  const left = Date.parse(resetsAt) - t
+  if (Number.isNaN(left) || left < 0 || left > length) return null
+  return ((length - left) / length) * 100
+}
+
+const BAR_CELLS = 10
+/** The graphical bar where the surface has no `Svg`: Boxes, a cell to each 5%. */
+const WIDE_BAR_CELLS = 20
+/** Room for `100%`, set flush right so the figures line up under each other. */
+const FIGURE_CELLS = 5
+
+/**
+ * The graphical bar, in CSS pixels: a slim track with round ends, `inset` from
+ * the drawing's top and bottom so that the pace mark stands out past it.
+ */
+const SLIM_BAR = { width: 180, height: 8, inset: 3 }
+/**
+ * Cells the MCP servers get in the graphical layout's right block, wrapping
+ * inside them: a long list then grows down, and never pushes the block so wide
+ * that it no longer fits beside the gauges.
+ */
+const MCP_CELLS = 24
+
+/**
+ * An `Svg` is drawn apart from the page, so a theme key means nothing in it:
+ * the dark theme's own values, which read on a light ground too.
+ */
+const BAR_HEX: Record<string, string> = {
+  success: '#4eba65',
+  warning: '#ffc107',
+  error: '#ff6b80',
+}
+
+/**
+ * A level from 0 to 100 as a slim rounded bar; a level past 0 always shows a
+ * dot. `pace`, 0 to 100, adds a mark across the bar: where an even spend
+ * would stand.
+ */
+function slimBarSvg(percent: number, color: string, pace: number | null = null): string {
+  const { width, height, inset } = SLIM_BAR
+  const total = height + 2 * inset
+  const level = Math.max(0, Math.min(100, percent))
+  const filled = level === 0 ? 0 : Math.max(height, Math.round((width * level) / 100))
+  const r = height / 2
+  const track = `<rect width="${width}" height="${height}" y="${inset}" rx="${r}" fill="#808080" fill-opacity="0.3"/>`
+  const fill =
+    filled === 0
+      ? ''
+      : `<rect width="${filled}" height="${height}" y="${inset}" rx="${r}" fill="${BAR_HEX[color] ?? '#999999'}"/>`
+  // Two pixels wide, kept whole inside the drawing at either end.
+  const mark =
+    pace === null
+      ? ''
+      : `<rect x="${Math.max(0, Math.min(width - 2, Math.round((width * pace) / 100) - 1))}" width="2" height="${total}" rx="1" fill="#9a9a9a"/>`
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${total}" viewBox="0 0 ${width} ${total}">${track}${fill}${mark}</svg>`
+}
+
+function filledCells(percent: number, cells = BAR_CELLS): number {
+  return Math.max(0, Math.min(cells, Math.round((percent / 100) * cells)))
+}
+
+function bar(percent: number, cells = BAR_CELLS): string {
+  const filled = filledCells(percent, cells)
   return '█'.repeat(filled) + '░'.repeat(cells - filled)
 }
 
@@ -141,7 +309,13 @@ function hitColor(percent: number): string {
   return 'error'
 }
 
-type MeterElements = { Box: ElementTable['Box']; Text: ElementTable['Text'] }
+type MeterElements = {
+  Box: ElementTable['Box']
+  Text: ElementTable['Text']
+  Button: ElementTable['Button']
+  /** The terminal has none. */
+  Svg?: Elements['desktop']['Svg']
+}
 
 /** The meter's rows, the same in the band above the prompt and in the pane. */
 function meterTree(
@@ -151,8 +325,11 @@ function meterTree(
   usage: McpUsage,
   isWorking: boolean,
   ttl: number,
+  alertActions: AlertActions = null,
+  layout: Layout = 'cells',
 ): RenderElement {
-  const { Box, Text } = ui
+  const { Box, Text, Button } = ui
+  const isGraphical = layout === 'graphical'
   const sep = <Text dimColor> │ </Text>
   const label = (text: string) => <Text dimColor>{text}</Text>
 
@@ -179,10 +356,43 @@ function meterTree(
 
   // The gauges: the context window, then the rate-limit windows (the 5-hour
   // session, the week, a gateway's spend limit).
-  type Gauge = { key: string; name: string; color: string; body: RenderChildren }
+  // `body` is the gauge as the cells layout draws it, after its name; `percent`
+  // (null: no level known) and `detail` are what the graphical layout sets in
+  // columns of its own.
+  type Gauge = {
+    key: string
+    name: string
+    color: string
+    body: RenderChildren
+    percent: number | null
+    detail: RenderChildren
+    /** Where an even spend of the window would stand, 0 to 100; null for no mark. */
+    pace: number | null
+  }
   const gauges: Gauge[] = []
+  // The cells bar, the cell at `pace` given up to the mark.
+  const cellsBar = (percent: number, color: string, pace: number | null) => {
+    const blocks = bar(percent)
+    if (pace === null) return <Text color={color}>{blocks}</Text>
+    const at = Math.min(BAR_CELLS - 1, Math.floor((pace / 100) * BAR_CELLS))
+    return (
+      <Box>
+        {at === 0 ? null : <Text color={color}>{blocks.slice(0, at)}</Text>}
+        <Text>│</Text>
+        {at === BAR_CELLS - 1 ? null : <Text color={color}>{blocks.slice(at + 1)}</Text>}
+      </Box>
+    )
+  }
   if (m.contextWindow === null) {
-    gauges.push({ key: 'ctx', name: 'ctx', color: 'inactive', body: label('—') })
+    gauges.push({
+      key: 'ctx',
+      name: 'ctx',
+      color: 'inactive',
+      body: label('—'),
+      percent: null,
+      detail: null,
+      pace: null,
+    })
   } else if (m.contextPercent === null || m.contextTokens === null) {
     gauges.push({
       key: 'ctx',
@@ -194,6 +404,9 @@ function meterTree(
           <Text color="suggestion"> 0/{formatTokens(m.contextWindow)}</Text>
         </Box>
       ),
+      percent: 0,
+      detail: <Text color="suggestion">0/{formatTokens(m.contextWindow)}</Text>,
+      pace: null,
     })
   } else {
     const color = contextColor(m.contextPercent)
@@ -204,75 +417,97 @@ function meterTree(
       body: (
         <Box>
           <Text color={color}>{bar(m.contextPercent)}</Text>
-          <Text color="suggestion"> {formatTokens(m.contextTokens)}</Text>
+          <Text color="suggestion" tabular> {formatTokens(m.contextTokens)}</Text>
           <Text dimColor>/{formatTokens(m.contextWindow)}</Text>
-          <Text color={color} bold> ({m.contextPercent}%)</Text>
+          <Text color={color} bold tabular> ({m.contextPercent}%)</Text>
         </Box>
       ),
+      percent: m.contextPercent,
+      detail: (
+        <Box>
+          <Text color="suggestion" tabular>{formatTokens(m.contextTokens)}</Text>
+          <Text dimColor>/{formatTokens(m.contextWindow)}</Text>
+        </Box>
+      ),
+      pace: null,
     })
   }
   for (const l of m.limits) {
     const color = contextColor(l.percentUsed)
     const resetIn = formatResetIn(l.resetsAt, t)
+    const pace = pacePercent(l.kind, l.resetsAt, t)
     gauges.push({
       key: `limit-${l.kind}`,
       name: LIMIT_LABELS[l.kind] ?? l.kind,
       color,
       body: (
         <Box>
-          <Text color={color}>{bar(Math.min(100, l.percentUsed))}</Text>
-          <Text color={color} bold> {Math.round(l.percentUsed)}%</Text>
+          {cellsBar(l.percentUsed, color, pace)}
+          <Text color={color} bold tabular> {Math.round(l.percentUsed)}%</Text>
           {resetIn === null ? null : label(` · resets in ${resetIn}`)}
         </Box>
       ),
+      percent: l.percentUsed,
+      detail: resetIn === null ? null : label(`resets in ${resetIn}`),
+      pace,
     })
   }
 
   // Cache temperature
   const ttlLabel = ttl === 60 * MINUTE ? '1h' : '5m'
-  let cachePart
+  let cacheValue
   if (isWorking) {
-    cachePart = (
-      <Box>
-        {label('cache ')}
-        <Text color="planMode" bold>● live</Text>
-      </Box>
-    )
+    cacheValue = <Text color="planMode" bold>● live</Text>
   } else if (m.lastResponseAt === null) {
-    cachePart = label(`cache ○ empty (${ttlLabel})`)
+    cacheValue = label(`○ empty (${ttlLabel})`)
   } else {
     const left = m.lastResponseAt + ttl - t
     const [color, state] =
       left <= 0 ? ['error', '❄ cold'] : left > ttl / 2 ? ['success', '● hot'] : ['warning', '◐ warm']
-    cachePart = (
+    cacheValue = (
       <Box>
-        {label('cache ')}
         <Text color={color}>{state}</Text>
-        {left > 0 ? <Text color={color} bold> {formatCountdown(left)}</Text> : null}
+        {left > 0 ? (
+          <Text color={color} bold tabular> {isGraphical ? formatCountdownCoarse(left) : formatCountdown(left)}</Text>
+        ) : null}
       </Box>
     )
   }
+  const cachePart = (
+    <Box>
+      {label('cache ')}
+      {cacheValue}
+    </Box>
+  )
 
   // Estimated API cost
-  const costPart =
+  const costValue =
     m.costUsd === null ? (
-      label('cost —')
+      label('—')
     ) : (
       <Box>
         <Text color={costColor(m.costUsd)} bold>~${m.costUsd.toFixed(2)}</Text>
         {m.isSubscription ? label(' (API est)') : null}
       </Box>
     )
+  const costPart =
+    m.costUsd === null ? (
+      <Box>
+        {label('cost ')}
+        {costValue}
+      </Box>
+    ) : (
+      costValue
+    )
 
   // Last turn's tokens
-  let turnPart = null
+  let turnValue = null
   if (m.lastTurn !== null) {
     const { input, cacheRead, cacheWrite, output } = m.lastTurn
     const totalIn = input + cacheRead + cacheWrite
     const hit = totalIn === 0 ? 0 : Math.round((cacheRead / totalIn) * 100)
-    turnPart = (
+    turnValue = (
       <Box>
-        {label('last: ')}
         <Text color="ide">{formatTokens(totalIn)} in</Text>
         {label(' (')}
         <Text color={hitColor(hit)}>{hit}% cached</Text>
@@ -283,11 +518,21 @@ function meterTree(
       </Box>
     )
   }
+  const turnPart =
+    turnValue === null ? null : (
+      <Box>
+        {label('last: ')}
+        {turnValue}
+      </Box>
+    )
 
   // MCP servers: the ones called this session first, with their call counts.
   const { servers, calls } = usage
   const used = servers.filter(s => (calls[s] ?? 0) > 0).sort((a, b) => calls[b]! - calls[a]!)
   const idle = servers.filter(s => (calls[s] ?? 0) === 0)
+  // A session can connect dozens: name the idle ones only while they are few,
+  // else count them. /mcp, or the desktop app's Connectors panel, lists them.
+  const isIdleCounted = idle.length > IDLE_NAMED
   const mcpEntries = [
     ...used.map(s => (
       <Box key={`used-${s}`}>
@@ -295,9 +540,11 @@ function meterTree(
         <Text color="suggestion" bold> ×{calls[s]}</Text>
       </Box>
     )),
-    ...idle.map(s => (
-      <Text key={`idle-${s}`} dimColor>○ {serverLabel(s)}</Text>
-    )),
+    ...(isIdleCounted
+      ? [<Text key="idle-count" dimColor>○ {idle.length} idle</Text>]
+      : idle.map(s => (
+          <Text key={`idle-${s}`} dimColor>○ {serverLabel(s)}</Text>
+        ))),
   ]
 
   const meterLine = (
@@ -328,24 +575,132 @@ function meterTree(
     </Box>
   )
 
+  const mcpBody = servers.length === 0 ? label('none connected') : mcpEntries
   const mcpLine = (
     <Box flexWrap="wrap" columnGap={1}>
       {label('mcp')}
-      {servers.length === 0 ? label('none connected') : mcpEntries}
+      {mcpBody}
     </Box>
   )
+
+  // The "compact?" row, while a context threshold was crossed and not answered.
+  const alertLine =
+    alertActions === null ? null : (
+      <Box flexWrap="wrap" columnGap={1}>
+        <Text color={contextColor(alertActions.percent ?? 0)} bold>
+          ⚠ context {alertActions.percent ?? '?'}%
+        </Text>
+        {label('· compact now?')}
+        <Button key="compact" label="Compact" hotkey="c" variant="primary" onPress={alertActions.compact} />
+        <Button key="later" label="Later" hotkey="l" role="dismiss" onPress={alertActions.later} />
+      </Box>
+    )
+
+  if (isGraphical) {
+    // Proportional type, and a band as wide as the chat: bordered cells of
+    // unequal width cannot line up there, and one column leaves half of it
+    // empty. So two blocks, pushed to the band's two edges: the gauges on the
+    // left, each a row of fixed columns (name, bar, figure, detail), and on the
+    // right the cache, the cost and the MCP servers, a name and a value to a
+    // row. Above them the model on the left and the last turn on the right.
+    //
+    // The right block is kept narrow (short values, the servers in a fixed
+    // width) so that it fits beside the gauges in the chat's column; a band
+    // too narrow for both wraps it under them, where the one width of the name
+    // column keeps the two blocks' values in line.
+    const { Svg } = ui
+    const row = (key: string, name: string, children: RenderChildren, align: 'center' | 'flex-start' = 'center') => (
+      <Box key={key} alignItems={align} columnGap={1}>
+        <Box width={nameCells} flexShrink={0}>
+          {label(name)}
+        </Box>
+        {children}
+      </Box>
+    )
+    const gaugeBar = (g: Gauge, percent: number) => {
+      if (Svg !== undefined) {
+        return (
+          <Svg
+            source={slimBarSvg(percent, g.color, g.pace)}
+            alt={
+              g.pace === null
+                ? `${g.name} ${Math.round(percent)}%`
+                : `${g.name} ${Math.round(percent)}%, ${Math.round(g.pace)}% of the window gone`
+            }
+            width={SLIM_BAR.width}
+            height={SLIM_BAR.height + 2 * SLIM_BAR.inset}
+          />
+        )
+      }
+      // No vector leaf: the level as filled Boxes.
+      const filled = filledCells(percent, WIDE_BAR_CELLS)
+      return (
+        <Box key={`bar-${g.key}`} width={WIDE_BAR_CELLS} height={1} flexShrink={0} backgroundColor="subtle">
+          {filled === 0 ? null : (
+            <Box key={`fill-${g.key}`} width={filled} height={1} backgroundColor={g.color} />
+          )}
+        </Box>
+      )
+    }
+    const nameCells = Math.max(...gauges.map(g => g.name.length), 'cache'.length) + 1
+    const spread = { flexWrap: 'wrap', justifyContent: 'space-between', columnGap: 4, rowGap: 'xs' } as const
+    return (
+      <Box flexDirection="column" rowGap="xs">
+        <Box {...spread}>
+          {modelPart}
+          {turnPart}
+        </Box>
+        <Box {...spread}>
+          <Box flexDirection="column" rowGap="xs">
+            {gauges.map(g =>
+              row(
+                `row-${g.key}`,
+                g.name,
+                g.percent === null ? (
+                  label('—')
+                ) : (
+                  <Box alignItems="center" columnGap={1}>
+                    {gaugeBar(g, g.percent)}
+                    <Box width={FIGURE_CELLS} flexShrink={0} justifyContent="flex-end">
+                      <Text color={g.color} bold tabular>{Math.round(g.percent)}%</Text>
+                    </Box>
+                    {g.detail}
+                  </Box>
+                ),
+              ),
+            )}
+          </Box>
+          <Box flexDirection="column" rowGap="xs">
+            {row('row-cache', 'cache', cacheValue)}
+            {row('row-cost', 'cost', costValue)}
+            {row(
+              'row-mcp',
+              'mcp',
+              <Box width={MCP_CELLS} flexWrap="wrap" columnGap={1}>
+                {mcpBody}
+              </Box>,
+              'flex-start',
+            )}
+          </Box>
+        </Box>
+        {alertLine}
+      </Box>
+    )
+  }
 
   return (
     <Box flexDirection="column">
       {meterLine}
       {barsLine}
       {mcpLine}
+      {alertLine}
     </Box>
   )
 }
 
 export const register: Register = (on, options) => {
   const ttlSetting = String(options.cacheTtl ?? 'auto')
+  const alertsOn = options.contextAlerts !== false
 
   const ttlFor = (m: Meter): number => {
     if (ttlSetting === '1h') return 60 * MINUTE
@@ -366,20 +721,35 @@ export const register: Register = (on, options) => {
       limits: usage.rateLimits.length > 0 ? usage.rateLimits.map(l => ({ ...l })) : m.limits,
     }))
     await refreshServers($)
-    await $.command.register({ name: 'meter', description: 'Show the usage meter in a pane' })
+    await $.command.register({ name: 'meter', description: 'Show the usage meter in a pane; `alert <percent>` simulates a context fill' })
     if (e.surface !== null && PANE_SURFACES.has(e.surface)) openPane($)
     const startedAt = await $.clock.now()
     await update($, now, () => startedAt)
     await armCountdown($, ttlFor)
+    await refreshTickRate($, e.surface)
 
-    // Tick every second while a cache countdown runs, else once a minute
-    // for the rate-limit reset times; an idle tick costs no engine call.
-    let idleTicks = 0
+    // Redraw as often as what is on screen changes, and no more: each second
+    // while a cache countdown shows its seconds (a cells surface is attached,
+    // or it is in its last minute), else when its minute turns, and at least
+    // once a minute for the rate-limit reset times. A tick that redraws
+    // nothing costs no engine call: the time is reckoned from the last
+    // reading and the ticks since.
+    const minuteOf = (t: number) => (countingUntil > 0 ? Math.floor((countingUntil - EXPIRY_GRACE - t) / MINUTE) : -1)
+    let ticks = 0
+    let readAt = startedAt
+    let shownMinute = Number.NaN
     $.clock.every(1000, async () => {
+      ticks += 1
       const isCounting = countingUntil > 0
-      if (!isCounting && ++idleTicks < 60) return
-      idleTicks = 0
+      const reckoned = readAt + ticks * 1000
+      const isDue =
+        isCounting &&
+        (showsSeconds || countingUntil - EXPIRY_GRACE - reckoned < MINUTE || minuteOf(reckoned) !== shownMinute)
+      if (!isDue && ticks < 60) return
+      ticks = 0
       const t = await $.clock.now()
+      readAt = t
+      shownMinute = minuteOf(t)
       if (isCounting && t > countingUntil) countingUntil = 0
       await update($, now, () => t)
     })
@@ -404,6 +774,7 @@ export const register: Register = (on, options) => {
       }
     })
     if (limitsKnown) await armCountdown($, ttlFor)
+    if (alertsOn && e.changed.includes('context')) await checkContextAlert($, e.context.percent ?? null)
     return next(e)
   })
 
@@ -452,10 +823,15 @@ export const register: Register = (on, options) => {
     const result = await next(e)
     const server = mcpServerOf(e.tool)
     if (server !== null && result.deny === undefined) {
-      await update($, mcp, u => ({
-        servers: u.servers.includes(server) ? u.servers : [...u.servers, server].sort(),
-        calls: { ...u.calls, [server]: (u.calls[server] ?? 0) + 1 },
-      }))
+      // A count that cannot be written is lost; the call's result is not.
+      try {
+        await update($, mcp, u => ({
+          servers: u.servers.includes(server) ? u.servers : [...u.servers, server].sort(),
+          calls: { ...u.calls, [server]: (u.calls[server] ?? 0) + 1 },
+        }))
+      } catch {
+        // Nothing to do: the meter shows one call fewer.
+      }
     }
     return result
   })
@@ -475,6 +851,7 @@ export const register: Register = (on, options) => {
       }))
       await update($, mcp, u => ({ ...u, calls: {} }))
       await update($, working, () => false)
+      await update($, alert, () => NO_ALERT)
       countingUntil = 0
     }
     return next(e)
@@ -483,29 +860,54 @@ export const register: Register = (on, options) => {
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     // Whatever else draws in this band (another mod's band, the engine's survey) goes beneath the meter.
     const below = await next(e)
-    const [m, t, usage] = await Promise.all([read($, meter), read($, now), read($, mcp)])
+    const [m, t, usage, a] = await Promise.all([read($, meter), read($, now), read($, mcp), read($, alert)])
     const ui = $.ui.resolve(e)
     const { Box } = ui
     return (
       <Box flexDirection="column">
-        {meterTree(ui, m, t, usage, e.props.isWorking, ttlFor(m))}
+        {meterTree(ui, m, t, usage, e.props.isWorking, ttlFor(m), alertActionsFor($, m, a), layoutFor(e.surface))}
         {below}
       </Box>
     )
   })
 
-  // VS Code and the mobile app draw no band above the prompt: there the meter is a pane.
+  // VS Code and the mobile app draw no band above the prompt: there the meter is a pane,
+  // which `/meter` opens on the terminal and the desktop app too.
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const [m, t, usage, isWorking] = await Promise.all([
+    const [m, t, usage, isWorking, a] = await Promise.all([
       read($, meter),
       read($, now),
       read($, mcp),
       read($, working),
+      read($, alert),
     ])
-    return meterTree($.ui.resolve(e), m, t, usage, isWorking, ttlFor(m))
+    return meterTree(
+      $.ui.resolve(e),
+      m,
+      t,
+      usage,
+      isWorking,
+      ttlFor(m),
+      alertActionsFor($, m, a),
+      layoutFor(e.surface),
+    )
   })
 
-  on('command.run', { command: 'meter' }, async $ => {
+  on('command.run', { command: 'meter' }, async ($, e) => {
+    // `/meter alert <percent>`: feed the meter a pretend fill, to see the
+    // alert without filling the window. The next real measurement corrects it.
+    const fake = /^alert\s+(\d{1,3})$/.exec(e.args.trim())
+    if (fake !== null) {
+      if (!alertsOn) return { text: 'Context alerts are off (contextAlerts).' }
+      const percent = Math.min(100, Number(fake[1]))
+      await update($, meter, m => ({
+        ...m,
+        contextPercent: percent,
+        contextTokens: m.contextWindow === null ? m.contextTokens : Math.round((m.contextWindow * percent) / 100),
+      }))
+      await checkContextAlert($, percent)
+      return { text: `Pretending the context window is at ${percent}%; the next response's measurement sets it back.` }
+    }
     await update($, paneAsked, () => true)
     const opened = await $.ui.open(PANE_ARGS)
     return { text: opened.isPlaced ? 'Usage meter opened.' : `Usage meter waits: ${opened.reason}` }
@@ -514,6 +916,7 @@ export const register: Register = (on, options) => {
   on('session.attach', async ($, e, next) => {
     const attached = await next(e)
     if (PANE_SURFACES.has(e.surface)) openPane($)
+    await refreshTickRate($, e.surface)
     return attached
   })
 
@@ -523,6 +926,7 @@ export const register: Register = (on, options) => {
       const surfaces = await $.session.surfaces()
       if (!surfaces.some(s => PANE_SURFACES.has(s))) await $.ui.close({ id: PANE })
     }
+    await refreshTickRate($)
     return detached
   })
 }

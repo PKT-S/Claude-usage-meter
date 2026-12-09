@@ -18,6 +18,12 @@ export type Meter = {
   } | null
 }
 
+/** The context-fill prompt: `pending` is the threshold whose "compact?" row shows, `reached` the highest announced at the current fill. */
+export type ContextAlert = {
+  pending: number | null
+  reached: number
+}
+
 export type McpUsage = {
   /** Connected MCP servers, by the name their tools carry (`claude_ai_Gmail`). */
   servers: string[]
@@ -27,6 +33,13 @@ export type McpUsage = {
 
 declare module 'claude-code' {
   interface PluginState {
-    'usage-meter': { meter: Meter; now: number; mcp: McpUsage; working: boolean; paneAsked: boolean }
+    'usage-meter': {
+      meter: Meter
+      now: number
+      mcp: McpUsage
+      working: boolean
+      paneAsked: boolean
+      alert: ContextAlert
+    }
   }
 }

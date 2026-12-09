@@ -6,28 +6,37 @@ A Claude Code mod that keeps a live band above the prompt:
 
 - **Model**: the session's model, as `/model` shows it.
 - **Effort**: the reasoning effort (`/effort`) the last request ran at; it appears after the first reply and follows changes on the next one.
-- **Context**: window fill; the bar goes yellow at 60% and red at 80%.
-- **Cache**: time left before the prompt cache expires since the last response — `● hot`, `◐ warm` (past half the TTL), `❄ cold`; `● live` while a turn runs.
+- **Context**: window fill; the bar goes yellow at 60% and red at 80%. When the fill crosses 25, 50, 75 or 100% the meter toasts once and shows a `⚠ context 52% · compact now? [ Compact ] [ Later ]` row: Compact runs the same compaction `/compact` does (between turns; while a turn runs it says so and offers again), Later hides the row until the next threshold. The thresholds re-arm once the fill drops, so a compaction or `/clear` starts them over. Click a button, or focus the band (`ctrl+x tab`) and press its hotkey, `c` or `l`.
+- **Cache**: time left before the prompt cache expires since the last response — `● hot`, `◐ warm` (past half the TTL), `❄ cold`; `● live` while a turn runs. The terminal counts it down by the second; the other surfaces by the minute (`59m`) until the last one, so they redraw once a minute.
 - **Cost**: the session total `/cost` reports. On a subscription it is labelled `(API est)`: what it would cost at API prices.
 - **Last turn**: input tokens, share served from cache, tokens written to cache, output tokens.
-- **Usage limits**: a bar per rate-limit window the account reports — the 5-hour `session`, the `week`, a gateway's `spend` limit — with when it resets; yellow at 60%, red at 80%.
-- **MCP**: connected servers. `●` with a call count for those used this session, `○` for idle ones.
+- **Usage limits**: a bar per rate-limit window the account reports — the 5-hour `session`, the `week`, a gateway's `spend` limit — with when it resets; yellow at 60%, red at 80%. The `session` and `week` bars carry a pace mark (`███░░│░░░░`): how much of the window has gone by, so a bar short of the mark is under an even spend and one past it is ahead.
+- **MCP**: connected servers. `●` with a call count for those used this session, `○` for idle ones: named while there are six or fewer, counted (`○ 21 idle`) past that. A connector named by an id shows its first group (`08a16da6…`). `/mcp`, or the desktop app's Connectors panel, has the full list.
 
-In the terminal and the desktop app it is a band above the prompt; collapse/expand it with `ctrl+x ctrl+a`. VS Code and the mobile app (watching a session on your computer through Remote Control) have no such band, so there the meter opens as a pane on its own. `/meter` opens that pane on any surface.
+In the terminal and the desktop app it is a band above the prompt; collapse/expand it with `ctrl+x ctrl+a`. VS Code and the mobile app (watching a session on your computer through Remote Control) have no such band, so there the meter opens as a pane on its own. `/meter` opens that pane on any surface. `/meter alert 25` pretends the context is at 25%, to see the alert without filling the window; the next response's measurement sets it back.
+
+The desktop app sets the band in proportional type, where bordered cells of unequal width cannot line up. There, and in the pane VS Code and the mobile app show, the meter is two blocks at its two edges instead. On the left, each gauge is a row of fixed columns: name, a slim rounded bar, the percentage, then the tokens or the reset time. On the right, the cache, the cost and the MCP servers are a name and a value to a row. Above them sit the model on the left and the last turn on the right. A window too narrow for both blocks wraps the right one under the left.
 
 ## Install
 
 At a Claude Code prompt:
 
 ```
-/plugin install usage-meter --marketplace BastianEG34/usage-meter
+/plugin install usage-meter --marketplace PKT-S/Claude-usage-meter
 ```
 
 Answer `y` to add the marketplace and pick the user scope: it then shows in every session.
 
 ## Settings
 
-The prompt cache's lifetime can't be read from Claude Code, so it is a setting (`/plugin configure usage-meter@usage-meter`):
+Set with `/plugin configure usage-meter@usage-meter`.
+
+| `contextAlerts` | |
+| --- | --- |
+| `true` (default) | toast at 25/50/75/100% context fill and offer to compact from the meter |
+| `false` | the context bar alone |
+
+The prompt cache's lifetime can't be read from Claude Code, so it is a setting too:
 
 | `cacheTtl` | |
 | --- | --- |
