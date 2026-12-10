@@ -196,9 +196,8 @@ function pacePercent(kind: string, resetsAt: string | undefined, t: number): num
   return ((length - left) / length) * 100
 }
 
-const BAR_CELLS = 10
-/** The graphical bar where the surface has no `Svg`: Boxes, a cell to each 5%. */
-const WIDE_BAR_CELLS = 20
+/** A bar's length in cells, a cell to each 5%: in characters, or in Boxes where a graphical surface has no `Svg`. */
+const BAR_CELLS = 20
 /** Room for `100%`, set flush right so the figures line up under each other. */
 const FIGURE_CELLS = 5
 
@@ -255,6 +254,23 @@ function filledCells(percent: number, cells = BAR_CELLS): number {
 function bar(percent: number, cells = BAR_CELLS): string {
   const filled = filledCells(percent, cells)
   return '█'.repeat(filled) + '░'.repeat(cells - filled)
+}
+
+/**
+ * The cells bar with the pace drawn into it, a shade to each of four states:
+ * `█` used, `▓` used past an even spend, `▒` not used though an even spend
+ * would have, `░` the rest. The pace is where `█▒` give way to `▓░`, so the
+ * bar stays one unbroken strip; level with the pace, it reads as `bar` does.
+ */
+function paceBar(percent: number, pace: number, cells = BAR_CELLS): string {
+  const filled = filledCells(percent, cells)
+  const even = filledCells(pace, cells)
+  return (
+    '█'.repeat(Math.min(filled, even)) +
+    '▓'.repeat(Math.max(0, filled - even)) +
+    '▒'.repeat(Math.max(0, even - filled)) +
+    '░'.repeat(cells - Math.max(filled, even))
+  )
 }
 
 const LIMIT_LABELS: Record<string, string> = {
@@ -347,48 +363,25 @@ function meterTree(
     </Box>
   )
 
-  // A bordered cell, its border the colour of what it holds.
-  const cell = (key: string, color: string, children: RenderChildren) => (
-    <Box key={key} borderStyle="round" borderColor={color} paddingX={1}>
-      {children}
-    </Box>
-  )
-
   // The gauges: the context window, then the rate-limit windows (the 5-hour
-  // session, the week, a gateway's spend limit).
-  // `body` is the gauge as the cells layout draws it, after its name; `percent`
-  // (null: no level known) and `detail` are what the graphical layout sets in
-  // columns of its own.
+  // session, the week, a gateway's spend limit). Each layout sets them in
+  // columns of its own: the name, the bar, `percent` (null: no level known),
+  // then `detail`.
   type Gauge = {
     key: string
     name: string
     color: string
-    body: RenderChildren
     percent: number | null
     detail: RenderChildren
     /** Where an even spend of the window would stand, 0 to 100; null for no mark. */
     pace: number | null
   }
   const gauges: Gauge[] = []
-  // The cells bar, the cell at `pace` given up to the mark.
-  const cellsBar = (percent: number, color: string, pace: number | null) => {
-    const blocks = bar(percent)
-    if (pace === null) return <Text color={color}>{blocks}</Text>
-    const at = Math.min(BAR_CELLS - 1, Math.floor((pace / 100) * BAR_CELLS))
-    return (
-      <Box>
-        {at === 0 ? null : <Text color={color}>{blocks.slice(0, at)}</Text>}
-        <Text>│</Text>
-        {at === BAR_CELLS - 1 ? null : <Text color={color}>{blocks.slice(at + 1)}</Text>}
-      </Box>
-    )
-  }
   if (m.contextWindow === null) {
     gauges.push({
       key: 'ctx',
       name: 'ctx',
       color: 'inactive',
-      body: label('—'),
       percent: null,
       detail: null,
       pace: null,
@@ -398,12 +391,6 @@ function meterTree(
       key: 'ctx',
       name: 'ctx',
       color: 'success',
-      body: (
-        <Box>
-          <Text color="success">{bar(0)}</Text>
-          <Text color="suggestion"> 0/{formatTokens(m.contextWindow)}</Text>
-        </Box>
-      ),
       percent: 0,
       detail: <Text color="suggestion">0/{formatTokens(m.contextWindow)}</Text>,
       pace: null,
@@ -414,14 +401,6 @@ function meterTree(
       key: 'ctx',
       name: 'ctx',
       color,
-      body: (
-        <Box>
-          <Text color={color}>{bar(m.contextPercent)}</Text>
-          <Text color="suggestion" tabular> {formatTokens(m.contextTokens)}</Text>
-          <Text dimColor>/{formatTokens(m.contextWindow)}</Text>
-          <Text color={color} bold tabular> ({m.contextPercent}%)</Text>
-        </Box>
-      ),
       percent: m.contextPercent,
       detail: (
         <Box>
@@ -440,13 +419,6 @@ function meterTree(
       key: `limit-${l.kind}`,
       name: LIMIT_LABELS[l.kind] ?? l.kind,
       color,
-      body: (
-        <Box>
-          {cellsBar(l.percentUsed, color, pace)}
-          <Text color={color} bold tabular> {Math.round(l.percentUsed)}%</Text>
-          {resetIn === null ? null : label(` · resets in ${resetIn}`)}
-        </Box>
-      ),
       percent: l.percentUsed,
       detail: resetIn === null ? null : label(`resets in ${resetIn}`),
       pace,
@@ -473,13 +445,6 @@ function meterTree(
       </Box>
     )
   }
-  const cachePart = (
-    <Box>
-      {label('cache ')}
-      {cacheValue}
-    </Box>
-  )
-
   // Estimated API cost
   const costValue =
     m.costUsd === null ? (
@@ -490,16 +455,6 @@ function meterTree(
         {m.isSubscription ? label(' (API est)') : null}
       </Box>
     )
-  const costPart =
-    m.costUsd === null ? (
-      <Box>
-        {label('cost ')}
-        {costValue}
-      </Box>
-    ) : (
-      costValue
-    )
-
   // Last turn's tokens
   let turnValue = null
   if (m.lastTurn !== null) {
@@ -546,34 +501,6 @@ function meterTree(
           <Text key={`idle-${s}`} dimColor>○ {serverLabel(s)}</Text>
         ))),
   ]
-
-  const meterLine = (
-    <Box flexWrap="wrap">
-      {modelPart}
-      {sep}
-      {cachePart}
-      {sep}
-      {costPart}
-      {turnPart === null ? null : sep}
-      {turnPart}
-    </Box>
-  )
-
-  // Every gauge side by side, each in its own cell.
-  const barsLine = (
-    <Box flexWrap="wrap">
-      {gauges.map(g =>
-        cell(
-          g.key,
-          g.color,
-          <Box>
-            {label(`${g.name} `)}
-            {g.body}
-          </Box>,
-        ),
-      )}
-    </Box>
-  )
 
   const mcpBody = servers.length === 0 ? label('none connected') : mcpEntries
   const mcpLine = (
@@ -633,9 +560,9 @@ function meterTree(
         )
       }
       // No vector leaf: the level as filled Boxes.
-      const filled = filledCells(percent, WIDE_BAR_CELLS)
+      const filled = filledCells(percent)
       return (
-        <Box key={`bar-${g.key}`} width={WIDE_BAR_CELLS} height={1} flexShrink={0} backgroundColor="subtle">
+        <Box key={`bar-${g.key}`} width={BAR_CELLS} height={1} flexShrink={0} backgroundColor="subtle">
           {filled === 0 ? null : (
             <Box key={`fill-${g.key}`} width={filled} height={1} backgroundColor={g.color} />
           )}
@@ -688,11 +615,53 @@ function meterTree(
     )
   }
 
+  // The terminal's grid: under a line for the model and the MCP servers, a row
+  // to each gauge and to each figure (the cache, the cost, the last turn), all
+  // with the one name column, so the bars are of one length and start under
+  // each other, their figures flush right. The rows fall into two columns of
+  // equal height, the gauges first; a terminal too narrow for both wraps the
+  // second under the first, where the name column keeps the values in line.
+  const names = [...gauges.map(g => g.name), 'cache', 'cost', 'last']
+  const nameCells = Math.max(...names.map(n => n.length)) + 2
+  const row = (key: string, name: string, children: RenderChildren) => (
+    <Box key={key}>
+      {label(name.padEnd(nameCells))}
+      {children}
+    </Box>
+  )
+  const rows = [
+    ...gauges.map(g =>
+      row(
+        `row-${g.key}`,
+        g.name,
+        g.percent === null ? (
+          label('—')
+        ) : (
+          <Box>
+            <Text color={g.color}>{g.pace === null ? bar(g.percent) : paceBar(g.percent, g.pace)}</Text>
+            <Text color={g.color} bold tabular>{`${Math.round(g.percent)}%`.padStart(FIGURE_CELLS)}</Text>
+            {g.detail === null ? null : label('  ')}
+            {g.detail}
+          </Box>
+        ),
+      ),
+    ),
+    row('row-cache', 'cache', cacheValue),
+    row('row-cost', 'cost', costValue),
+    row('row-last', 'last', turnValue ?? label('—')),
+  ]
+  const half = Math.ceil(rows.length / 2)
   return (
     <Box flexDirection="column">
-      {meterLine}
-      {barsLine}
-      {mcpLine}
+      <Box flexWrap="wrap">
+        {modelPart}
+        {sep}
+        {mcpLine}
+      </Box>
+      <Box flexWrap="wrap" columnGap={4}>
+        <Box key="column-left" flexDirection="column">{rows.slice(0, half)}</Box>
+        <Box key="column-right" flexDirection="column">{rows.slice(half)}</Box>
+      </Box>
       {alertLine}
     </Box>
   )

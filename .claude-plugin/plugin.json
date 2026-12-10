@@ -1,6 +1,6 @@
 {
   "name": "usage-meter",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "A live band above the prompt: model and effort, context window with compaction alerts, prompt-cache temperature, estimated API cost, last-turn tokens and MCP servers in use.",
   "author": {
     "name": "BastianEG34"

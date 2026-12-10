@@ -142,10 +142,11 @@ test('shows model, context, cost and a hot cache on every surface', async ($, on
     const ui = await $.ui.mount({ ...BAND, surface })
     const text = await textOf(ui)
     expect(text).toContain('Opus 5.5 · effort high')
-    // The desktop app sets the figure in a column of its own, before the tokens.
-    expect(text).toContain(surface === 'terminal' ? '42k/200k (21%)' : '21%42k/200k')
+    // The figure in a column of its own, before the tokens; the terminal pads its columns with spaces.
+    expect(text).toContain(surface === 'terminal' ? 'ctx    ████░░░░░░░░░░░░░░░░  21%  42k/200k' : '21%42k/200k')
     expect(text).toContain('~$1.23')
-    expect(text).toContain(surface === 'terminal' ? 'cache ● hot 4:00' : 'cache● hot 4m')
+    expect(text).toContain(surface === 'terminal' ? 'cache  ● hot 4:00' : 'cache● hot 4m')
+    if (surface === 'terminal') expect(text).toContain('last   10k in (90% cached, 0 written) · 500 out')
     expect(text).toContain('90% cached')
     await ui.unmount()
   }
@@ -164,7 +165,7 @@ test('a 1h TTL keeps it warm past 5 minutes', { options: { cacheTtl: '1h' } }, a
   await clock.advance(40 * 60_000)
 
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
-  expect(await textOf(ui)).toContain('cache ◐ warm 20:00')
+  expect(await textOf(ui)).toContain('cache  ◐ warm 20:00')
 })
 
 test('stays up while a survey holds the band, the survey beneath it', async ($, on) => {
@@ -229,10 +230,18 @@ test('draws a bar for each rate-limit window with its reset time', async ($, on)
 
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
   const text = await textOf(ui)
-  // The mark stands where an even spend would: 2h50m into the 5 hours, 3d20h into the week.
-  expect(text).toContain('session ███░░│░░░░ 35% · resets in 2h 10m')
-  expect(text).toContain('week █████│███░ 85% · resets in 3d 4h')
+  // The shading turns where an even spend would stand: 2h50m into the 5 hours
+  // (short of it, `▒` up to there), 3d20h into the week (past it, `▓` from there).
+  expect(text).toContain('session  ███████▒▒▒▒░░░░░░░░░  35%  resets in 2h 10m')
+  expect(text).toContain('week     ███████████▓▓▓▓▓▓░░░  85%  resets in 3d 4h')
   expect(text).toContain('(API est)')
+  // Two columns of equal height, no bordered cells: the three gauges, then the cache, the cost and the last turn.
+  const rows = ['row-ctx', 'row-limit-five_hour', 'row-limit-seven_day', 'row-cache', 'row-cost', 'row-last']
+  for (const key of ['column-left', 'column-right', ...rows]) {
+    expect(await ui.find({ type: 'Box', key })).toBeDefined()
+  }
+  expect(text.indexOf('week ')).toBeLessThan(text.indexOf('cache '))
+  expect((await ui.findAll({ type: 'Box' })).filter(b => b.props.borderStyle !== undefined)).toEqual([])
 })
 
 test('a window with no known end or length carries no pace mark', async ($, on) => {
@@ -251,10 +260,11 @@ test('a window with no known end or length carries no pace mark', async ($, on) 
 
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
   const text = await textOf(ui)
-  expect(text).toContain('session ███░░░░░░░ 35%')
-  expect(text).toContain('week █████░░░░░ 50%')
-  expect(text).toContain('spend █░░░░░░░░░ 12%')
-  expect(text).not.toContain('│░')
+  expect(text).toContain('session  ███████░░░░░░░░░░░░░  35%')
+  expect(text).toContain('week     ██████████░░░░░░░░░░  50%')
+  expect(text).toContain('spend    ██░░░░░░░░░░░░░░░░░░  12%  resets in 1h 0m')
+  expect(text).not.toContain('▒')
+  expect(text).not.toContain('▓')
   await ui.unmount()
 
   const desktop = await $.ui.mount({ ...BAND, surface: 'desktop' })
@@ -306,7 +316,7 @@ test('the desktop app draws two blocks of rows, the gauges with slim vector bars
   expect(await textOf(pane)).not.toContain('█')
   await pane.unmount()
   const inline = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await textOf(inline)).toContain('██░░░░░░░░')
+  expect(await textOf(inline)).toContain('ctx      ████░░░░░░░░░░░░░░░░  21%  42k/200k')
 })
 
 test('up to six idle MCP servers are named, an id by its first group', async ($, on) => {
@@ -397,7 +407,7 @@ test('the pane shows the cache as live while a turn runs', async ($, on) => {
   expect(await textOf(ui)).toContain('cache● live')
   await ui.unmount()
   const inline = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await textOf(inline)).toContain('cache ● live')
+  expect(await textOf(inline)).toContain('cache  ● live')
 })
 
 test("a subagent's turn does not leave the pane live", async ($, on) => {
@@ -431,7 +441,7 @@ test('with no terminal attached the countdown is redrawn by the minute, by the s
   expect(await textOf(ui)).toContain('cache● hot 3m')
   await ui.unmount()
   let stale = await $.ui.mount({ ...BAND, surface: 'terminal' })
-  expect(await textOf(stale)).toContain('cache ● hot 3:59')
+  expect(await textOf(stale)).toContain('cache  ● hot 3:59')
   await stale.unmount()
 
   // In the last minute every second is drawn.
@@ -464,7 +474,7 @@ test('with no terminal attached the countdown is redrawn by the minute, by the s
   await $.session.attach({ surface: 'terminal', clientId: 'tty' })
   await clock.advance(30_000)
   stale = await $.ui.mount({ ...BAND, surface: 'terminal' })
-  expect(await textOf(stale)).toContain('cache ● hot 4:30')
+  expect(await textOf(stale)).toContain('cache  ● hot 4:30')
 })
 
 test("a gateway's spend limit alone is not a subscription", async ($, on) => {
@@ -477,7 +487,7 @@ test("a gateway's spend limit alone is not a subscription", async ($, on) => {
 
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
   const text = await textOf(ui)
-  expect(text).toContain('spend █░░░░░░░░░ 12%')
+  expect(text).toContain('spend  ██░░░░░░░░░░░░░░░░░░  12%')
   expect(text).not.toContain('(API est)')
   expect(text).toContain('~$1.23')
 })
@@ -492,7 +502,7 @@ test('the limit bars leave when the windows leave', async ($, on) => {
     })
   await measure([{ kind: 'five_hour', percentUsed: 34.5 }])
   let ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
-  expect(await textOf(ui)).toContain('session ███░░░░░░░ 35%')
+  expect(await textOf(ui)).toContain('session  ███████░░░░░░░░░░░░░  35%')
   expect(await textOf(ui)).toContain('(API est)')
   await ui.unmount()
 
@@ -510,8 +520,9 @@ test('/clear starts the cache, the fill and the call counts over', async ($, on)
 
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
   const text = await textOf(ui)
-  expect(text).toContain('cache ○ empty')
-  expect(text).toContain('0/200k')
+  expect(text).toContain('cache  ○ empty')
+  expect(text).toContain('ctx    ░░░░░░░░░░░░░░░░░░░░   0%  0/200k')
+  expect(text).toContain('last   —')
   expect(text).toContain('○ Gmail')
   expect(text).toContain('effort high')
 })
@@ -601,12 +612,12 @@ test('/meter alert <percent> simulates a fill and the next measurement corrects 
   let ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
   let text = await textOf(ui)
   expect(text).toContain('⚠ context 25%')
-  expect(text).toContain('50k/200k (25%)')
+  expect(text).toContain('  25%  50k/200k')
   await ui.unmount()
 
   await fill($, 20)
   ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
   text = await textOf(ui)
   expect(text).not.toContain('compact now?')
-  expect(text).toContain('40k/200k (20%)')
+  expect(text).toContain('  20%  40k/200k')
 })
