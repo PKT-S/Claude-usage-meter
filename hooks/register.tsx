@@ -1,7 +1,15 @@
 import { atom, read, update } from 'claude-code'
-import type { Elements, ElementTable, EngineInterface, Register, RenderChildren, RenderElement } from 'claude-code'
+import type {
+  Elements,
+  ElementTable,
+  EngineInterface,
+  Register,
+  RenderChildren,
+  RenderElement,
+  SessionPromptCache,
+} from 'claude-code'
 
-import type { ContextAlert, McpUsage, Meter } from '../types'
+import type { CacheReading, ContextAlert, McpUsage, Meter } from '../types'
 
 const EMPTY: Meter = {
   model: null,
@@ -18,6 +26,8 @@ const EMPTY: Meter = {
 
 const meter = atom({ plugin: 'usage-meter', key: 'meter' } as const, EMPTY)
 const now = atom({ plugin: 'usage-meter', key: 'now' } as const, 0)
+/** The engine's own reading of the prompt cache; null before one, and on a build that reports none. */
+const cache = atom({ plugin: 'usage-meter', key: 'cache' } as const, null)
 const NO_MCP: McpUsage = { servers: [], calls: {} }
 const mcp = atom({ plugin: 'usage-meter', key: 'mcp' } as const, NO_MCP)
 /** A main-loop turn is running: the pane has no `isWorking` prop of its own. */
@@ -91,9 +101,31 @@ const IDLE_NAMED = 6
 // on a reload, and `session.start` runs again then and re-arms it.
 let countingUntil = 0
 
-async function armCountdown($: EngineInterface, ttlFor: (m: Meter) => number): Promise<void> {
-  const m = await read($, meter)
-  countingUntil = m.lastResponseAt === null ? 0 : m.lastResponseAt + ttlFor(m) + EXPIRY_GRACE
+async function armCountdown($: EngineInterface): Promise<void> {
+  const [m, reading] = await Promise.all([read($, meter), read($, cache)])
+  const { expiresAt } = cacheOf(reading, m)
+  countingUntil = expiresAt === null ? 0 : expiresAt + EXPIRY_GRACE
+}
+
+const TTL_MS: Record<CacheReading['ttl'], number> = { '5m': 5 * MINUTE, '1h': 60 * MINUTE }
+
+function cacheReadingFrom(promptCache: SessionPromptCache): CacheReading {
+  return {
+    expiresAt: promptCache.expiresAt ?? null,
+    ttl: promptCache.ttl,
+    recacheTokens: promptCache.recacheTokens ?? null,
+  }
+}
+
+/**
+ * The cache to draw: the engine's reading, else an estimate from the last
+ * response, for a Claude Code that does not report the cache: 1h on a
+ * subscription, 5m otherwise.
+ */
+function cacheOf(reading: CacheReading | null, m: Meter): CacheReading {
+  if (reading !== null) return reading
+  const ttl = m.isSubscription ? '1h' : '5m'
+  return { expiresAt: m.lastResponseAt === null ? null : m.lastResponseAt + TTL_MS[ttl], ttl, recacheTokens: null }
 }
 
 // Whether a surface that draws the countdown's seconds is attached: the cells
@@ -196,6 +228,52 @@ function pacePercent(kind: string, resetsAt: string | undefined, t: number): num
   return ((length - left) / length) * 100
 }
 
+/**
+ * The share of a window that must be gone before its spend is projected: 30
+ * minutes of the session, some 17 hours of the week. Earlier, one long turn
+ * would read as a pace.
+ */
+const FORECAST_FROM = 10
+
+/** Where the spend so far leads, kept up at the same rate. */
+type Forecast = {
+  /** The percentage used when the window resets; past 100, the limit comes first. */
+  atReset: number
+  /** Milliseconds until the limit is reached; null when the window resets before. */
+  runsOutIn: number | null
+}
+
+/** Null where there is no pace to project from, or too little of the window has gone. */
+function forecastOf(kind: string, percent: number, pace: number | null): Forecast | null {
+  const length = WINDOW_MS[kind]
+  if (length === undefined || pace === null || pace < FORECAST_FROM) return null
+  const atReset = (percent / pace) * 100
+  const elapsed = (length * pace) / 100
+  return { atReset, runsOutIn: atReset <= 100 ? null : Math.max(0, ((100 - percent) / percent) * elapsed) }
+}
+
+/**
+ * A limit's color says whether it will last, not how full it is: 85% with the
+ * reset near is fine, 40% a tenth of the way in is not. Without a forecast the
+ * level is all there is to go by.
+ */
+function limitColor(percent: number, forecast: Forecast | null): string {
+  if (forecast === null) return levelColor(percent)
+  if (percent >= 100 || (percent >= 80 && forecast.atReset > 100)) return 'error'
+  return forecast.atReset >= 90 ? 'warning' : 'success'
+}
+
+/** What stands after a limit's figure: when it resets, and where the spend leads until then. */
+function limitDetail(percent: number, resetIn: string | null, forecast: Forecast | null): string | null {
+  if (resetIn === null) return null
+  const resets = `resets in ${resetIn}`
+  if (percent >= 100) return `${resets}, limit reached`
+  if (forecast === null) return resets
+  return forecast.runsOutIn === null
+    ? `${resets} at ~${Math.round(forecast.atReset)}%`
+    : `${resets}, out in ~${formatDuration(forecast.runsOutIn)}`
+}
+
 /** A bar's length in cells, a cell to each 5%: in characters, or in Boxes where a graphical surface has no `Svg`. */
 const BAR_CELLS = 20
 /** Room for `100%`, set flush right so the figures line up under each other. */
@@ -247,6 +325,11 @@ function slimBarSvg(percent: number, color: string, pace: number | null = null):
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${total}" viewBox="0 0 ${width} ${total}">${track}${fill}${mark}</svg>`
 }
 
+/** `35%`, or a dash for a level not known. */
+function figureOf(percent: number | null): string {
+  return percent === null ? '—' : `${Math.round(percent)}%`
+}
+
 function filledCells(percent: number, cells = BAR_CELLS): number {
   return Math.max(0, Math.min(cells, Math.round((percent / 100) * cells)))
 }
@@ -286,11 +369,20 @@ function isSubscriptionFrom(limits: readonly { kind: string }[]): boolean {
   return limits.some(l => SUBSCRIPTION_WINDOWS.has(l.kind))
 }
 
-/** Time until an ISO timestamp, coarse: `2h 10m`, `3d 4h`, `45m`. */
+/** Time until an ISO timestamp, as `formatDuration`; null for none. */
 function formatResetIn(resetsAt: string | undefined, t: number): string | null {
   if (resetsAt === undefined) return null
   const ms = Date.parse(resetsAt) - t
-  if (Number.isNaN(ms)) return null
+  return Number.isNaN(ms) ? null : formatDuration(ms)
+}
+
+/** The window ended after its last reading, so the figure is of one that is gone. */
+function hasReset(resetsAt: string | undefined, t: number): boolean {
+  return resetsAt !== undefined && Date.parse(resetsAt) <= t
+}
+
+/** Coarse: `2h 10m`, `3d 4h`, `45m`. */
+function formatDuration(ms: number): string {
   const minutes = Math.max(0, Math.ceil(ms / MINUTE))
   const days = Math.floor(minutes / 1440)
   const hours = Math.floor((minutes % 1440) / 60)
@@ -299,7 +391,7 @@ function formatResetIn(resetsAt: string | undefined, t: number): string | null {
   return `${minutes}m`
 }
 
-function contextColor(percent: number): string {
+function levelColor(percent: number): string {
   if (percent >= 80) return 'error'
   if (percent >= 60) return 'warning'
   return 'success'
@@ -340,7 +432,7 @@ function meterTree(
   t: number,
   usage: McpUsage,
   isWorking: boolean,
-  ttl: number,
+  promptCache: CacheReading,
   alertActions: AlertActions = null,
   layout: Layout = 'cells',
 ): RenderElement {
@@ -365,8 +457,8 @@ function meterTree(
 
   // The gauges: the context window, then the rate-limit windows (the 5-hour
   // session, the week, a gateway's spend limit). Each layout sets them in
-  // columns of its own: the name, the bar, `percent` (null: no level known),
-  // then `detail`.
+  // columns of its own: the name, the bar, `percent` (null: no level known, an
+  // empty bar), then `detail`.
   type Gauge = {
     key: string
     name: string
@@ -396,7 +488,7 @@ function meterTree(
       pace: null,
     })
   } else {
-    const color = contextColor(m.contextPercent)
+    const color = levelColor(m.contextPercent)
     gauges.push({
       key: 'ctx',
       name: 'ctx',
@@ -412,36 +504,46 @@ function meterTree(
     })
   }
   for (const l of m.limits) {
-    const color = contextColor(l.percentUsed)
-    const resetIn = formatResetIn(l.resetsAt, t)
+    const key = `limit-${l.kind}`
+    const name = LIMIT_LABELS[l.kind] ?? l.kind
+    // Only a response brings a new reading. The new window is not drawn as 0%:
+    // another session can have spent from it.
+    if (hasReset(l.resetsAt, t)) {
+      const detail = label('has reset, updates on next reply')
+      gauges.push({ key, name, color: 'inactive', percent: null, detail, pace: null })
+      continue
+    }
     const pace = pacePercent(l.kind, l.resetsAt, t)
+    const forecast = forecastOf(l.kind, l.percentUsed, pace)
+    const detail = limitDetail(l.percentUsed, formatResetIn(l.resetsAt, t), forecast)
     gauges.push({
-      key: `limit-${l.kind}`,
-      name: LIMIT_LABELS[l.kind] ?? l.kind,
-      color,
+      key,
+      name,
+      color: limitColor(l.percentUsed, forecast),
       percent: l.percentUsed,
-      detail: resetIn === null ? null : label(`resets in ${resetIn}`),
+      detail: detail === null ? null : label(detail),
       pace,
     })
   }
 
   // Cache temperature
-  const ttlLabel = ttl === 60 * MINUTE ? '1h' : '5m'
   let cacheValue
   if (isWorking) {
     cacheValue = <Text color="planMode" bold>● live</Text>
-  } else if (m.lastResponseAt === null) {
-    cacheValue = label(`○ empty (${ttlLabel})`)
+  } else if (promptCache.expiresAt === null) {
+    cacheValue = label(`○ empty (${promptCache.ttl})`)
   } else {
-    const left = m.lastResponseAt + ttl - t
+    const left = promptCache.expiresAt - t
     const [color, state] =
-      left <= 0 ? ['error', '❄ cold'] : left > ttl / 2 ? ['success', '● hot'] : ['warning', '◐ warm']
+      left <= 0 ? ['error', '❄ cold'] : left > TTL_MS[promptCache.ttl] / 2 ? ['success', '● hot'] : ['warning', '◐ warm']
     cacheValue = (
       <Box>
         <Text color={color}>{state}</Text>
         {left > 0 ? (
           <Text color={color} bold tabular> {isGraphical ? formatCountdownCoarse(left) : formatCountdown(left)}</Text>
-        ) : null}
+        ) : promptCache.recacheTokens === null ? null : (
+          label(` · ${formatTokens(promptCache.recacheTokens)} to recache`)
+        )}
       </Box>
     )
   }
@@ -514,7 +616,7 @@ function meterTree(
   const alertLine =
     alertActions === null ? null : (
       <Box flexWrap="wrap" columnGap={1}>
-        <Text color={contextColor(alertActions.percent ?? 0)} bold>
+        <Text color={levelColor(alertActions.percent ?? 0)} bold>
           ⚠ context {alertActions.percent ?? '?'}%
         </Text>
         {label('· compact now?')}
@@ -544,15 +646,18 @@ function meterTree(
         {children}
       </Box>
     )
-    const gaugeBar = (g: Gauge, percent: number) => {
+    const gaugeBar = (g: Gauge) => {
+      const percent = g.percent ?? 0
       if (Svg !== undefined) {
         return (
           <Svg
             source={slimBarSvg(percent, g.color, g.pace)}
             alt={
-              g.pace === null
-                ? `${g.name} ${Math.round(percent)}%`
-                : `${g.name} ${Math.round(percent)}%, ${Math.round(g.pace)}% of the window gone`
+              g.percent === null
+                ? `${g.name}, no reading`
+                : g.pace === null
+                  ? `${g.name} ${Math.round(percent)}%`
+                  : `${g.name} ${Math.round(percent)}%, ${Math.round(g.pace)}% of the window gone`
             }
             width={SLIM_BAR.width}
             height={SLIM_BAR.height + 2 * SLIM_BAR.inset}
@@ -583,17 +688,13 @@ function meterTree(
               row(
                 `row-${g.key}`,
                 g.name,
-                g.percent === null ? (
-                  label('—')
-                ) : (
-                  <Box alignItems="center" columnGap={1}>
-                    {gaugeBar(g, g.percent)}
-                    <Box width={FIGURE_CELLS} flexShrink={0} justifyContent="flex-end">
-                      <Text color={g.color} bold tabular>{Math.round(g.percent)}%</Text>
-                    </Box>
-                    {g.detail}
+                <Box alignItems="center" columnGap={1}>
+                  {gaugeBar(g)}
+                  <Box width={FIGURE_CELLS} flexShrink={0} justifyContent="flex-end">
+                    <Text color={g.color} bold tabular>{figureOf(g.percent)}</Text>
                   </Box>
-                ),
+                  {g.detail}
+                </Box>,
               ),
             )}
           </Box>
@@ -634,16 +735,12 @@ function meterTree(
       row(
         `row-${g.key}`,
         g.name,
-        g.percent === null ? (
-          label('—')
-        ) : (
-          <Box>
-            <Text color={g.color}>{g.pace === null ? bar(g.percent) : paceBar(g.percent, g.pace)}</Text>
-            <Text color={g.color} bold tabular>{`${Math.round(g.percent)}%`.padStart(FIGURE_CELLS)}</Text>
-            {g.detail === null ? null : label('  ')}
-            {g.detail}
-          </Box>
-        ),
+        <Box>
+          <Text color={g.color}>{g.pace === null ? bar(g.percent ?? 0) : paceBar(g.percent ?? 0, g.pace)}</Text>
+          <Text color={g.color} bold tabular>{figureOf(g.percent).padStart(FIGURE_CELLS)}</Text>
+          {g.detail === null ? null : label('  ')}
+          {g.detail}
+        </Box>,
       ),
     ),
     row('row-cache', 'cache', cacheValue),
@@ -668,14 +765,7 @@ function meterTree(
 }
 
 export const register: Register = (on, options) => {
-  const ttlSetting = String(options.cacheTtl ?? 'auto')
   const alertsOn = options.contextAlerts !== false
-
-  const ttlFor = (m: Meter): number => {
-    if (ttlSetting === '1h') return 60 * MINUTE
-    if (ttlSetting === '5m') return 5 * MINUTE
-    return m.isSubscription ? 60 * MINUTE : 5 * MINUTE
-  }
 
   on('session.start', async ($, e, next) => {
     const [usage, model] = await Promise.all([$.session.usage(), $.session.model()])
@@ -689,12 +779,14 @@ export const register: Register = (on, options) => {
       isSubscription: m.isSubscription || isSubscriptionFrom(usage.rateLimits),
       limits: usage.rateLimits.length > 0 ? usage.rateLimits.map(l => ({ ...l })) : m.limits,
     }))
+    const { promptCache } = usage
+    if (promptCache !== undefined) await update($, cache, () => cacheReadingFrom(promptCache))
     await refreshServers($)
     await $.command.register({ name: 'meter', description: 'Show the usage meter in a pane; `alert <percent>` simulates a context fill' })
     if (e.surface !== null && PANE_SURFACES.has(e.surface)) openPane($)
     const startedAt = await $.clock.now()
     await update($, now, () => startedAt)
-    await armCountdown($, ttlFor)
+    await armCountdown($)
     await refreshTickRate($, e.surface)
 
     // Redraw as often as what is on screen changes, and no more: each second
@@ -742,7 +834,13 @@ export const register: Register = (on, options) => {
         limits,
       }
     })
-    if (limitsKnown) await armCountdown($, ttlFor)
+    // Absent though it changed, the cache is gone: an empty reading, since null
+    // would fall back to the estimate. Absent and unchanged, it was not reported.
+    const { promptCache } = e
+    const cacheKnown = promptCache !== undefined || e.changed.includes('promptCache')
+    if (promptCache !== undefined) await update($, cache, () => cacheReadingFrom(promptCache))
+    else if (cacheKnown) await update($, cache, c => (c === null ? null : { ...c, expiresAt: null, recacheTokens: null }))
+    if (limitsKnown || cacheKnown) await armCountdown($)
     if (alertsOn && e.changed.includes('context')) await checkContextAlert($, e.context.percent ?? null)
     return next(e)
   })
@@ -758,7 +856,8 @@ export const register: Register = (on, options) => {
     if (e.agentId !== undefined) return next(e)
     await update($, working, () => false)
 
-    const [t, model] = await Promise.all([$.clock.now(), $.session.model()])
+    const [t, model, { promptCache }] = await Promise.all([$.clock.now(), $.session.model(), $.session.usage()])
+    if (promptCache !== undefined) await update($, cache, () => cacheReadingFrom(promptCache))
     await update($, meter, m => ({
       ...m,
       model,
@@ -773,7 +872,7 @@ export const register: Register = (on, options) => {
         : m.lastTurn,
     }))
     await update($, now, () => t)
-    await armCountdown($, ttlFor)
+    await armCountdown($)
     await refreshServers($)
     return next(e)
   })
@@ -818,6 +917,7 @@ export const register: Register = (on, options) => {
         contextTokens: null,
         contextPercent: null,
       }))
+      await update($, cache, () => null)
       await update($, mcp, u => ({ ...u, calls: {} }))
       await update($, working, () => false)
       await update($, alert, () => NO_ALERT)
@@ -829,12 +929,18 @@ export const register: Register = (on, options) => {
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     // Whatever else draws in this band (another mod's band, the engine's survey) goes beneath the meter.
     const below = await next(e)
-    const [m, t, usage, a] = await Promise.all([read($, meter), read($, now), read($, mcp), read($, alert)])
+    const [m, t, usage, a, reading] = await Promise.all([
+      read($, meter),
+      read($, now),
+      read($, mcp),
+      read($, alert),
+      read($, cache),
+    ])
     const ui = $.ui.resolve(e)
     const { Box } = ui
     return (
       <Box flexDirection="column">
-        {meterTree(ui, m, t, usage, e.props.isWorking, ttlFor(m), alertActionsFor($, m, a), layoutFor(e.surface))}
+        {meterTree(ui, m, t, usage, e.props.isWorking, cacheOf(reading, m), alertActionsFor($, m, a), layoutFor(e.surface))}
         {below}
       </Box>
     )
@@ -843,12 +949,13 @@ export const register: Register = (on, options) => {
   // VS Code and the mobile app draw no band above the prompt: there the meter is a pane,
   // which `/meter` opens on the terminal and the desktop app too.
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const [m, t, usage, isWorking, a] = await Promise.all([
+    const [m, t, usage, isWorking, a, reading] = await Promise.all([
       read($, meter),
       read($, now),
       read($, mcp),
       read($, working),
       read($, alert),
+      read($, cache),
     ])
     return meterTree(
       $.ui.resolve(e),
@@ -856,7 +963,7 @@ export const register: Register = (on, options) => {
       t,
       usage,
       isWorking,
-      ttlFor(m),
+      cacheOf(reading, m),
       alertActionsFor($, m, a),
       layoutFor(e.surface),
     )

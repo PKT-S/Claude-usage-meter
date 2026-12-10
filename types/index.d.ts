@@ -18,6 +18,15 @@ export type Meter = {
   } | null
 }
 
+/** The main conversation's prompt cache, as the engine last reported it. */
+export type CacheReading = {
+  /** Milliseconds since the epoch; null when nothing is cached. */
+  expiresAt: number | null
+  ttl: '5m' | '1h'
+  /** Tokens the next request writes again if the cache is cold; null where not known. */
+  recacheTokens: number | null
+}
+
 /** The context-fill prompt: `pending` is the threshold whose "compact?" row shows, `reached` the highest announced at the current fill. */
 export type ContextAlert = {
   pending: number | null
@@ -36,6 +45,7 @@ declare module 'claude-code' {
     'usage-meter': {
       meter: Meter
       now: number
+      cache: CacheReading | null
       mcp: McpUsage
       working: boolean
       paneAsked: boolean

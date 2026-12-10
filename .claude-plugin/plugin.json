@@ -1,6 +1,6 @@
 {
   "name": "usage-meter",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "A live band above the prompt: model and effort, context window with compaction alerts, prompt-cache temperature, estimated API cost, last-turn tokens and MCP servers in use.",
   "author": {
     "name": "BastianEG34"
@@ -12,17 +12,6 @@
       "title": "Context alerts",
       "description": "Toast when the context window crosses 25, 50, 75 and 100%, and offer to /compact from the meter.",
       "default": true
-    },
-    "cacheTtl": {
-      "type": "string",
-      "title": "Prompt cache TTL",
-      "description": "How long the prompt cache lives after the last response. auto: 1h on a subscription, 5m otherwise.",
-      "default": "auto",
-      "options": [
-        "auto",
-        "5m",
-        "1h"
-      ]
     }
   }
 }

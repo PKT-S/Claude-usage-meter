@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
-import type { On, RenderSurface } from 'claude-code'
+import type { On, RenderSurface, SessionPromptCache } from 'claude-code'
 
 const BAND = {
   plugin: 'usage-meter',
@@ -37,6 +37,8 @@ const engine = {
   surfaces: ['terminal'] as RenderSurface[],
   toasts: [] as string[],
   compactions: 0,
+  // What `$.session.usage()` says of the prompt cache; undefined, as a build that reports none.
+  promptCache: undefined as SessionPromptCache | undefined,
 }
 
 // Stands in for the engine: a session on Opus 5.5 with a 200k window, then one turn.
@@ -60,8 +62,15 @@ async function oneTurn($: Engine, on: On, below?: string, setup?: (on: On) => vo
     return below === undefined ? <Box key="below" /> : <Text key="below">{below}</Text>
   })
   on('session.model', async () => ({ value: 'Opus 5.5' }))
+  engine.promptCache = undefined
   on('session.usage', async () => ({
-    value: { startedAt: 0, context: { window: 200_000 }, rateLimits: [], cost: { usd: 0 } },
+    value: {
+      startedAt: 0,
+      context: { window: 200_000 },
+      rateLimits: [],
+      cost: { usd: 0 },
+      ...(engine.promptCache === undefined ? {} : { promptCache: engine.promptCache }),
+    },
   }))
   on('tool.list', async () => ({ value: tools }))
   on('tool.call', async () => ({ result: 'ok', text: 'ok' }))
@@ -152,7 +161,7 @@ test('shows model, context, cost and a hot cache on every surface', async ($, on
   }
 })
 
-test('the cache goes cold after the 5m TTL', async ($, on) => {
+test('with no reading of the cache, it is taken to go cold 5m after the last response', async ($, on) => {
   const clock = await oneTurn($, on)
   await clock.advance(6 * 60_000)
 
@@ -160,12 +169,81 @@ test('the cache goes cold after the 5m TTL', async ($, on) => {
   expect(await textOf(ui)).toContain('cold')
 })
 
-test('a 1h TTL keeps it warm past 5 minutes', { options: { cacheTtl: '1h' } }, async ($, on) => {
-  const clock = await oneTurn($, on)
-  await clock.advance(40 * 60_000)
+// A measurement of the prompt cache alone; undefined once the engine has none to report.
+const measureCache = ($: Engine, promptCache?: SessionPromptCache) =>
+  $.session.measure({
+    context: { tokens: 42_000, window: 200_000, percent: 21 },
+    rateLimits: [],
+    ...(promptCache === undefined ? {} : { promptCache }),
+    changed: ['promptCache'],
+  })
 
+test("the countdown runs to the engine's own expiry, and a cold cache says what it costs", async ($, on) => {
+  const clock = await oneTurn($, on)
+  // An hour's cache, read half an hour ago, though the account has no subscription window.
+  const reading = { isWarm: true, ttl: '1h', recacheTokens: 182_400 } as const
+  await measureCache($, { ...reading, expiresAt: 1_000_000 + 31 * 60_000 })
+  await clock.advance(30_000)
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...BAND, surface })
+    const text = await textOf(ui)
+    expect(text).toContain(surface === 'terminal' ? 'cache  ● hot 30:30' : 'cache● hot 30m')
+    expect(text).not.toContain('to recache')
+    await ui.unmount()
+  }
+
+  await clock.advance(60_000)
+  const warm = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await textOf(warm)).toContain('cache  ◐ warm 29:30')
+  await warm.unmount()
+
+  await measureCache($, { ...reading, expiresAt: 1_000_000 + 100_000 })
+  await clock.advance(15_000)
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...BAND, surface })
+    expect(await textOf(ui)).toContain('❄ cold · 182k to recache')
+    await ui.unmount()
+  }
+})
+
+test('a cold cache of unknown size is cold alone', async ($, on) => {
+  await oneTurn($, on)
+  await measureCache($, { isWarm: false, expiresAt: 999_000, ttl: '5m' })
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
-  expect(await textOf(ui)).toContain('cache  ◐ warm 20:00')
+  const text = await textOf(ui)
+  expect(text).toContain('❄ cold')
+  expect(text).not.toContain('recache')
+})
+
+test('the cache is empty when nothing is cached', async ($, on) => {
+  await oneTurn($, on)
+  await measureCache($, { isWarm: false, ttl: '1h' })
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await textOf(ui)).toContain('cache  ○ empty (1h)')
+})
+
+test('a cache the engine drops reads as empty, not as the estimate', async ($, on) => {
+  await oneTurn($, on)
+  await measureCache($, { isWarm: true, expiresAt: 1_000_000 + 50 * 60_000, ttl: '1h', recacheTokens: 90_000 })
+  await measureCache($)
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await textOf(ui)).toContain('cache  ○ empty (1h)')
+})
+
+test("a turn's end and a session's start read the cache without waiting for a measurement", async ($, on) => {
+  await oneTurn($, on)
+  engine.promptCache = { isWarm: true, expiresAt: 1_000_000 + 50 * 60_000, ttl: '1h', recacheTokens: 90_000 }
+  await $.turn.complete({ reason: 'answer', answer: 'done', durationMs: 1, isAborted: false, turnId: 't2' })
+  let ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await textOf(ui)).toContain('cache  ● hot 50:00')
+  await ui.unmount()
+
+  // Resumed later, its cache long gone.
+  engine.promptCache = { isWarm: false, expiresAt: 400_000, ttl: '1h', recacheTokens: 90_000 }
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await textOf(ui)).toContain('cache  ❄ cold · 90k to recache')
 })
 
 test('stays up while a survey holds the band, the survey beneath it', async ($, on) => {
@@ -232,8 +310,8 @@ test('draws a bar for each rate-limit window with its reset time', async ($, on)
   const text = await textOf(ui)
   // The shading turns where an even spend would stand: 2h50m into the 5 hours
   // (short of it, `▒` up to there), 3d20h into the week (past it, `▓` from there).
-  expect(text).toContain('session  ███████▒▒▒▒░░░░░░░░░  35%  resets in 2h 10m')
-  expect(text).toContain('week     ███████████▓▓▓▓▓▓░░░  85%  resets in 3d 4h')
+  expect(text).toContain('session  ███████▒▒▒▒░░░░░░░░░  35%  resets in 2h 10m at ~61%')
+  expect(text).toContain('week     ███████████▓▓▓▓▓▓░░░  85%  resets in 3d 4h, out in ~16h 15m')
   expect(text).toContain('(API est)')
   // Two columns of equal height, no bordered cells: the three gauges, then the cache, the cost and the last turn.
   const rows = ['row-ctx', 'row-limit-five_hour', 'row-limit-seven_day', 'row-cache', 'row-cost', 'row-last']
@@ -242,6 +320,69 @@ test('draws a bar for each rate-limit window with its reset time', async ($, on)
   }
   expect(text.indexOf('week ')).toBeLessThan(text.indexOf('cache '))
   expect((await ui.findAll({ type: 'Box' })).filter(b => b.props.borderStyle !== undefined)).toEqual([])
+})
+
+const HOUR = 3_600_000
+const WINDOW_HOURS = { five_hour: 5, seven_day: 7 * 24 }
+
+// The one limit's row on the terminal and its color, `gone` (0 to 1) into its window.
+async function limitRow($: Engine, kind: keyof typeof WINDOW_HOURS, percentUsed: number, gone: number) {
+  const resetsAt = new Date(1_000_000 + WINDOW_HOURS[kind] * HOUR * (1 - gone)).toISOString()
+  await $.session.measure({
+    context: { tokens: 42_000, window: 200_000, percent: 21 },
+    rateLimits: [{ kind, percentUsed, resetsAt }],
+    changed: ['rateLimits'],
+  })
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  const text = await textOf(ui)
+  const figure = (await ui.findAll({ type: 'Text' })).find(t => t.text === `${percentUsed}%`.padStart(5))
+  await ui.unmount()
+  return { text, color: figure?.props.color }
+}
+
+test("a limit's color follows where the spend leads, not how full the bar is", async ($, on) => {
+  await oneTurn($, on)
+  const cases = [
+    // Nearly full, but the reset comes first.
+    { used: 85, gone: 0.97, color: 'success', says: 'at ~88%' },
+    { used: 50, gone: 0.95, color: 'success', says: 'at ~53%' },
+    // Little used, yet three times too fast.
+    { used: 45, gone: 0.15, color: 'warning', says: 'out in ~1d 6h' },
+    { used: 95, gone: 0.98, color: 'warning', says: 'at ~97%' },
+    { used: 82, gone: 0.5, color: 'error', says: 'out in ~18h 27m' },
+    { used: 100, gone: 0.5, color: 'error', says: 'limit reached' },
+  ]
+  for (const { used, gone, color, says } of cases) {
+    const row = await limitRow($, 'seven_day', used, gone)
+    expect(row.text).toContain(says)
+    expect(row.color).toBe(color)
+  }
+})
+
+test('too early in a window there is no forecast, and the level sets the color', async ($, on) => {
+  await oneTurn($, on)
+  let row = await limitRow($, 'five_hour', 9, 0.05)
+  expect(row.text).toContain('9%  resets in 4h 45m')
+  expect(row.text).not.toContain('~9')
+  expect(row.text).not.toContain('out in')
+  expect(row.color).toBe('success')
+
+  row = await limitRow($, 'five_hour', 65, 0.05)
+  expect(row.color).toBe('warning')
+})
+
+test('a window that reset while the session sat idle drops its old figure', async ($, on) => {
+  const clock = await oneTurn($, on)
+  const { text } = await limitRow($, 'five_hour', 72, 0.9)
+  expect(text).toContain('72%  resets in 30m at ~80%')
+  await clock.advance(32 * 60_000)
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await textOf(ui)).toContain('session  ░░░░░░░░░░░░░░░░░░░░    —  has reset, updates on next reply')
+  await ui.unmount()
+  const desktop = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await textOf(desktop)).toContain('session—has reset, updates on next reply')
+  expect((await desktop.findAll({ type: 'Svg' })).map(b => b.props.alt)).toEqual(['ctx 21%', 'session, no reading'])
 })
 
 test('a window with no known end or length carries no pace mark', async ($, on) => {
@@ -291,7 +432,7 @@ test('the desktop app draws two blocks of rows, the gauges with slim vector bars
   expect(text).not.toContain('░')
   // The model and the last turn, then the gauges, then the cache, the cost and the MCP servers.
   expect(text).toContain('Opus 5.5 · effort highlast: 10k in (90% cached, 0 written) · 500 outctx21%42k/200k')
-  expect(text).toContain('session35%resets in 2h 10m')
+  expect(text).toContain('session35%resets in 2h 10m at ~61%')
   expect(text).toContain('week120%cache● hot 60mcost~$1.23 (API est)mcp○ claude-in-chrome○ Gmail')
 
   const bars = (await ui.findAll({ type: 'Svg' })).map(b => b.props)
@@ -516,6 +657,7 @@ test('the limit bars leave when the windows leave', async ($, on) => {
 test('/clear starts the cache, the fill and the call counts over', async ($, on) => {
   await oneTurn($, on)
   await $.tool.call({ tool: 'mcp__claude_ai_Gmail__search', q: 'x' } as never)
+  await measureCache($, { isWarm: true, expiresAt: 1_000_000 + 60_000, ttl: '5m', recacheTokens: 42_000 })
   await $.session.end({ reason: 'clear', sessionId: 's1', resume: { id: 's1' } })
 
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
