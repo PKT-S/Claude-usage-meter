@@ -335,36 +335,32 @@ function filledCells(percent: number, cells = BAR_CELLS): number {
 }
 
 /**
- * Three quarters of a row high, so the bars of two rows do not touch. No shade
- * character is that low (`▒` fills its cell), so a bar's parts differ in color.
+ * The cells bar, the pace drawn into it, a shade to each of four states: `█`
+ * used, `▓` used past an even spend, `▒` not used though an even spend would
+ * have, `░` the rest. The pace is where `█▒` give way to `▓░`, so the bar stays
+ * one unbroken strip; level with the pace, or with none, it is `█░` alone.
+ *
+ * The `█` run comes as a length: it is drawn as underlined inverse spaces, the
+ * same block with a hairline of the ground at its foot, which keeps the bars of
+ * two rows apart. The shades take no such line: terminals that draw them as
+ * patterns draw the underline in the pattern too.
  */
-const BAR_CELL = '▆'
+function barRuns(percent: number, pace: number | null): { solid: number; shaded: string } {
+  const filled = filledCells(percent)
+  const even = pace === null ? filled : filledCells(pace)
+  return {
+    solid: Math.min(filled, even),
+    shaded:
+      '▓'.repeat(Math.max(0, filled - even)) +
+      '▒'.repeat(Math.max(0, even - filled)) +
+      '░'.repeat(BAR_CELLS - Math.max(filled, even)),
+  }
+}
 
 /** Columns that hold the cells layout's two blocks side by side, every figure in full. */
 const FULL_COLUMNS = 128
 /** Columns that still hold them once the second block is set closer and the last turn cut short. */
 const SIDE_BY_SIDE_COLUMNS = 104
-
-/** A run of the cells bar drawn alike. */
-type BarPart = { key: 'used' | 'past' | 'spare' | 'rest'; cells: number; color: string; isDim: boolean }
-
-/**
- * The cells bar with the pace drawn into it: `used`, in green up to an even
- * spend where the use runs past it, `past` for that excess in the gauge's own
- * color, `spare` for what an even spend would have used and was not, `rest`
- * for the track. With no pace there is neither `past` nor `spare`.
- */
-function barParts(percent: number, pace: number | null, color: string): BarPart[] {
-  const filled = filledCells(percent)
-  const even = pace === null ? filled : filledCells(pace)
-  const parts: BarPart[] = [
-    { key: 'used', cells: Math.min(filled, even), color: filled > even ? 'success' : color, isDim: false },
-    { key: 'past', cells: Math.max(0, filled - even), color, isDim: false },
-    { key: 'spare', cells: Math.max(0, even - filled), color, isDim: true },
-    { key: 'rest', cells: BAR_CELLS - Math.max(filled, even), color: 'subtle', isDim: false },
-  ]
-  return parts.filter(p => p.cells > 0)
-}
 
 const LIMIT_LABELS: Record<string, string> = {
   five_hour: 'session',
@@ -752,20 +748,20 @@ function meterTree(
     </Box>
   )
   const rows = [
-    ...gauges.map(g =>
-      row(
+    ...gauges.map(g => {
+      const runs = barRuns(g.percent ?? 0, g.pace)
+      return row(
         `row-${g.key}`,
         g.name,
         <Box>
-          {barParts(g.percent ?? 0, g.pace, g.color).map(p => (
-            <Text key={`${g.key}-${p.key}`} color={p.color} dimColor={p.isDim}>{BAR_CELL.repeat(p.cells)}</Text>
-          ))}
+          {runs.solid === 0 ? null : <Text color={g.color} inverse underline>{' '.repeat(runs.solid)}</Text>}
+          <Text color={g.color}>{runs.shaded}</Text>
           <Text color={g.color} bold tabular>{figureOf(g.percent).padStart(FIGURE_CELLS)}</Text>
           {g.detail === null ? null : label('  ')}
           {g.detail}
         </Box>,
-      ),
-    ),
+      )
+    }),
     row('row-cache', 'cache', cacheValue, cellsAt(gauges.length)),
     row('row-cost', 'cost', costValue, cellsAt(gauges.length + 1)),
     row('row-last', 'last', turnValue ?? label('—'), cellsAt(gauges.length + 2)),
