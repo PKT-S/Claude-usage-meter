@@ -140,11 +140,8 @@ async function step($: Engine, input: { effort?: string; agentId?: string }) {
   return stream.result
 }
 
-// A terminal bar's solid run is drawn as underlined inverse spaces: here it reads as the `█` it looks like.
-type Drawn = { text: string; props: Record<string, unknown> }
-const isSolid = (t: Drawn) => t.props.inverse === true && t.props.underline === true
-const textOf = async (ui: { findAll: (q: { type: string }) => Promise<Drawn[]> }) =>
-  (await ui.findAll({ type: 'Text' })).map(t => (isSolid(t) ? '█'.repeat(t.text.length) : t.text)).join('')
+const textOf = async (ui: { findAll: (q: { type: string }) => Promise<{ text: string }[]> }) =>
+  (await ui.findAll({ type: 'Text' })).map(t => t.text).join('')
 
 test('shows model, context, cost and a hot cache on every surface', async ($, on) => {
   const clock = await oneTurn($, on)
@@ -155,7 +152,7 @@ test('shows model, context, cost and a hot cache on every surface', async ($, on
     const text = await textOf(ui)
     expect(text).toContain('Opus 5.5 · effort high')
     // The figure in a column of its own, before the tokens; the terminal pads its columns with spaces.
-    expect(text).toContain(surface === 'terminal' ? 'ctx    ████░░░░░░░░░░░░░░░░  21%  42k/200k' : '21%42k/200k')
+    expect(text).toContain(surface === 'terminal' ? 'ctx    ▇▇▇▇░░░░░░░░░░░░░░░░  21%  42k/200k' : '21%42k/200k')
     expect(text).toContain('~$1.23')
     expect(text).toContain(surface === 'terminal' ? 'cache  ● hot 4:00' : 'cache● hot 4m')
     if (surface === 'terminal') expect(text).toContain('last   10k in (90% cached, 0 written) · 500 out')
@@ -313,8 +310,8 @@ test('draws a bar for each rate-limit window with its reset time', async ($, on)
   const text = await textOf(ui)
   // The shading turns where an even spend would stand: 2h50m into the 5 hours
   // (short of it, `▒` up to there), 3d20h into the week (past it, `▓` from there).
-  expect(text).toContain('session  ███████▒▒▒▒░░░░░░░░░  35%  resets in 2h 10m at ~61%')
-  expect(text).toContain('week     ███████████▓▓▓▓▓▓░░░  85%  resets in 3d 4h, out in ~16h')
+  expect(text).toContain('session  ▇▇▇▇▇▇▇▒▒▒▒░░░░░░░░░  35%  resets in 2h 10m at ~61%')
+  expect(text).toContain('week     ▇▇▇▇▇▇▇▇▇▇▇▓▓▓▓▓▓░░░  85%  resets in 3d 4h, out in ~16h')
   expect(text).toContain('(API est)')
   // Two columns of equal height, no bordered cells: the three gauges, then the cache, the cost and the last turn.
   const rows = ['row-ctx', 'row-limit-five_hour', 'row-limit-seven_day', 'row-cache', 'row-cost', 'row-last']
@@ -419,9 +416,9 @@ test('a window with no known end or length carries no pace mark', async ($, on) 
 
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
   const text = await textOf(ui)
-  expect(text).toContain('session  ███████░░░░░░░░░░░░░  35%')
-  expect(text).toContain('week     ██████████░░░░░░░░░░  50%')
-  expect(text).toContain('spend    ██░░░░░░░░░░░░░░░░░░  12%  resets in 1h 0m')
+  expect(text).toContain('session  ▇▇▇▇▇▇▇░░░░░░░░░░░░░  35%')
+  expect(text).toContain('week     ▇▇▇▇▇▇▇▇▇▇░░░░░░░░░░  50%')
+  expect(text).toContain('spend    ▇▇░░░░░░░░░░░░░░░░░░  12%  resets in 1h 0m')
   expect(text).not.toContain('▒')
   expect(text).not.toContain('▓')
   await ui.unmount()
@@ -446,7 +443,7 @@ test('the desktop app draws two blocks of rows, the gauges with slim vector bars
 
   const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
   const text = await textOf(ui)
-  expect(text).not.toContain('█')
+  expect(text).not.toContain('▇')
   expect(text).not.toContain('░')
   // The model and the last turn, then the gauges, then the cache, the cost and the MCP servers.
   expect(text).toContain('Opus 5.5 · effort highlast: 10k in (90% cached, 0 written) · 500 outctx21%42k/200k')
@@ -472,10 +469,10 @@ test('the desktop app draws two blocks of rows, the gauges with slim vector bars
 
   // The pane on the desktop app (/meter) draws the same way; the terminal's keeps the characters.
   const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect(await textOf(pane)).not.toContain('█')
+  expect(await textOf(pane)).not.toContain('▇')
   await pane.unmount()
   const inline = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await textOf(inline)).toContain('ctx      ████░░░░░░░░░░░░░░░░  21%  42k/200k')
+  expect(await textOf(inline)).toContain('ctx      ▇▇▇▇░░░░░░░░░░░░░░░░  21%  42k/200k')
 })
 
 test('up to six idle MCP servers are named, an id by its first group', async ($, on) => {
@@ -646,7 +643,7 @@ test("a gateway's spend limit alone is not a subscription", async ($, on) => {
 
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
   const text = await textOf(ui)
-  expect(text).toContain('spend  ██░░░░░░░░░░░░░░░░░░  12%')
+  expect(text).toContain('spend  ▇▇░░░░░░░░░░░░░░░░░░  12%')
   expect(text).not.toContain('(API est)')
   expect(text).toContain('~$1.23')
 })
@@ -661,7 +658,7 @@ test('the limit bars leave when the windows leave', async ($, on) => {
     })
   await measure([{ kind: 'five_hour', percentUsed: 34.5 }])
   let ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
-  expect(await textOf(ui)).toContain('session  ███████░░░░░░░░░░░░░  35%')
+  expect(await textOf(ui)).toContain('session  ▇▇▇▇▇▇▇░░░░░░░░░░░░░  35%')
   expect(await textOf(ui)).toContain('(API est)')
   await ui.unmount()
 

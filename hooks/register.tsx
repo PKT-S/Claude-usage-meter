@@ -335,26 +335,23 @@ function filledCells(percent: number, cells = BAR_CELLS): number {
 }
 
 /**
- * The cells bar, the pace drawn into it, a shade to each of four states: `█`
+ * The cells bar, the pace drawn into it, a shade to each of four states: `▇`
  * used, `▓` used past an even spend, `▒` not used though an even spend would
- * have, `░` the rest. The pace is where `█▒` give way to `▓░`, so the bar stays
- * one unbroken strip; level with the pace, or with none, it is `█░` alone.
+ * have, `░` the rest. The pace is where `▇▒` give way to `▓░`, so the bar stays
+ * one unbroken strip; level with the pace, or with none, it is `▇░` alone.
  *
- * The `█` run comes as a length: it is drawn as underlined inverse spaces, the
- * same block with a hairline of the ground at its foot, which keeps the bars of
- * two rows apart. The shades take no such line: terminals that draw them as
- * patterns draw the underline in the pattern too.
+ * `▇` stops an eighth short of its row, so the solid runs of two rows do not
+ * melt into one. No shade does: they fill their cells.
  */
-function barRuns(percent: number, pace: number | null): { solid: number; shaded: string } {
+function cellsBar(percent: number, pace: number | null): string {
   const filled = filledCells(percent)
   const even = pace === null ? filled : filledCells(pace)
-  return {
-    solid: Math.min(filled, even),
-    shaded:
-      '▓'.repeat(Math.max(0, filled - even)) +
-      '▒'.repeat(Math.max(0, even - filled)) +
-      '░'.repeat(BAR_CELLS - Math.max(filled, even)),
-  }
+  return (
+    '▇'.repeat(Math.min(filled, even)) +
+    '▓'.repeat(Math.max(0, filled - even)) +
+    '▒'.repeat(Math.max(0, even - filled)) +
+    '░'.repeat(BAR_CELLS - Math.max(filled, even))
+  )
 }
 
 /** Columns that hold the cells layout's two blocks side by side, every figure in full. */
@@ -748,20 +745,18 @@ function meterTree(
     </Box>
   )
   const rows = [
-    ...gauges.map(g => {
-      const runs = barRuns(g.percent ?? 0, g.pace)
-      return row(
+    ...gauges.map(g =>
+      row(
         `row-${g.key}`,
         g.name,
         <Box>
-          {runs.solid === 0 ? null : <Text color={g.color} inverse underline>{' '.repeat(runs.solid)}</Text>}
-          <Text color={g.color}>{runs.shaded}</Text>
+          <Text color={g.color}>{cellsBar(g.percent ?? 0, g.pace)}</Text>
           <Text color={g.color} bold tabular>{figureOf(g.percent).padStart(FIGURE_CELLS)}</Text>
           {g.detail === null ? null : label('  ')}
           {g.detail}
         </Box>,
-      )
-    }),
+      ),
+    ),
     row('row-cache', 'cache', cacheValue, cellsAt(gauges.length)),
     row('row-cost', 'cost', costValue, cellsAt(gauges.length + 1)),
     row('row-last', 'last', turnValue ?? label('—'), cellsAt(gauges.length + 2)),
