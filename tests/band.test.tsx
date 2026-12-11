@@ -366,33 +366,6 @@ test("a terminal bar's parts are told apart by color, the use past the pace in t
   expect(await partsOf()).toEqual([[11, 'success', false], [6, 'error', false], [3, 'subtle', false]])
 })
 
-test('an empty row keeps the bars apart, where the band has the height', async ($, on) => {
-  await oneTurn($, on)
-  const gapsIn = async (props: { maxRows?: number; bodyColumns?: number }) => {
-    const ui = await $.ui.mount({ ...BAND, surface: 'terminal', props: { ...BAND.props, ...props } })
-    const left = await ui.find({ type: 'Box', key: 'column-left' })
-    const right = await ui.find({ type: 'Box', key: 'column-right' })
-    await ui.unmount()
-    return [left?.props.rowGap, right?.props.rowGap]
-  }
-  const at = (ms: number) => new Date(1_000_000 + ms).toISOString()
-  await $.session.measure({
-    context: { tokens: 42_000, window: 200_000, percent: 21 },
-    rateLimits: [
-      { kind: 'five_hour', percentUsed: 10, resetsAt: at(HOUR) },
-      { kind: 'seven_day', percentUsed: 50, resetsAt: at(8 * HOUR) },
-    ],
-    changed: ['rateLimits'],
-  })
-  expect(await gapsIn({})).toEqual([1, 1])
-  // The second column wraps under the first: its figures stay close, for the two to fit the band.
-  expect(await gapsIn({ bodyColumns: 100 })).toEqual([1, 0])
-  // Short terminals: the model line and five rows fit in 6, with the second column wrapped they do not.
-  expect(await gapsIn({ maxRows: 6 })).toEqual([1, 1])
-  expect(await gapsIn({ maxRows: 6, bodyColumns: 100 })).toEqual([0, 0])
-  expect(await gapsIn({ maxRows: 5 })).toEqual([0, 0])
-})
-
 test('in a terminal of medium width the last turn is cut short, so the columns stay side by side', async ($, on) => {
   await oneTurn($, on)
   await limitRow($, 'seven_day', 50, 0.95)

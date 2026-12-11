@@ -49,7 +49,7 @@ function highestCrossed(percent: number | null): number {
 }
 
 const PANE = 'usage-meter'
-const PANE_ARGS = { id: PANE, title: 'Usage meter', rows: 6 }
+const PANE_ARGS = { id: PANE, title: 'Usage meter', rows: 4 }
 /** Surfaces that draw panes but no band above the prompt. */
 const PANE_SURFACES: ReadonlySet<string> = new Set(['vscode', 'mobile'])
 
@@ -345,9 +345,6 @@ const FULL_COLUMNS = 128
 /** Columns that still hold them once the second block is set closer and the last turn cut short. */
 const SIDE_BY_SIDE_COLUMNS = 104
 
-/** The rows and columns a site gives the cells layout. */
-type Room = { rows: number; columns: number }
-
 /** A run of the cells bar drawn alike. */
 type BarPart = { key: 'used' | 'past' | 'spare' | 'rest'; cells: number; color: string; isDim: boolean }
 
@@ -454,12 +451,11 @@ function meterTree(
   promptCache: CacheReading,
   alertActions: AlertActions = null,
   layout: Layout = 'cells',
-  room: Room = { rows: Infinity, columns: Infinity },
+  columns = Infinity,
 ): RenderElement {
   const { Box, Text, Button } = ui
   const isGraphical = layout === 'graphical'
-  const isSideBySide = room.columns >= SIDE_BY_SIDE_COLUMNS
-  const isTight = !isGraphical && isSideBySide && room.columns < FULL_COLUMNS
+  const isTight = !isGraphical && columns >= SIDE_BY_SIDE_COLUMNS && columns < FULL_COLUMNS
   const sep = <Text dimColor> │ </Text>
   const label = (text: string) => <Text dimColor>{text}</Text>
 
@@ -774,13 +770,6 @@ function meterTree(
     row('row-cost', 'cost', costValue, cellsAt(gauges.length + 1)),
     row('row-last', 'last', turnValue ?? label('—'), cellsAt(gauges.length + 2)),
   ]
-  // An empty row between the gauges keeps their bars apart, where the site has
-  // the height for it: a taller meter would scroll. The figures beside them
-  // follow suit; wrapped under them, they stay close.
-  const wrappedRows = isSideBySide ? 0 : rows.length - half
-  // The model line, the gauges with the rows between them, what wraps, the alert.
-  const gappedRows = 1 + (2 * half - 1) + wrappedRows + (alertLine === null ? 0 : 1)
-  const isGapped = gappedRows <= room.rows
   return (
     <Box flexDirection="column">
       <Box flexWrap="wrap">
@@ -789,8 +778,8 @@ function meterTree(
         {mcpLine}
       </Box>
       <Box flexWrap="wrap" columnGap={isTight ? 3 : 4}>
-        <Box key="column-left" flexDirection="column" rowGap={isGapped ? 1 : 0}>{rows.slice(0, half)}</Box>
-        <Box key="column-right" flexDirection="column" rowGap={isGapped && isSideBySide ? 1 : 0}>{rows.slice(half)}</Box>
+        <Box key="column-left" flexDirection="column">{rows.slice(0, half)}</Box>
+        <Box key="column-right" flexDirection="column">{rows.slice(half)}</Box>
       </Box>
       {alertLine}
     </Box>
@@ -982,7 +971,7 @@ export const register: Register = (on, options) => {
           cacheOf(reading, m),
           alertActionsFor($, m, a),
           layoutFor(e.surface),
-          { rows: e.props.maxRows, columns: e.props.bodyColumns },
+          e.props.bodyColumns,
         )}
         {below}
       </Box>
@@ -1009,7 +998,7 @@ export const register: Register = (on, options) => {
       cacheOf(reading, m),
       alertActionsFor($, m, a),
       layoutFor(e.surface),
-      { rows: Infinity, columns: e.props.bodyColumns },
+      e.props.bodyColumns,
     )
   })
 
