@@ -271,7 +271,7 @@ function limitDetail(percent: number, resetIn: string | null, forecast: Forecast
   if (forecast === null) return resets
   return forecast.runsOutIn === null
     ? `${resets} at ~${Math.round(forecast.atReset)}%`
-    : `${resets}, out in ~${formatDuration(forecast.runsOutIn)}`
+    : `${resets}, out in ~${formatRough(forecast.runsOutIn)}`
 }
 
 /** A bar's length in cells, a cell to each 5%: in characters, or in Boxes where a graphical surface has no `Svg`. */
@@ -340,8 +340,10 @@ function filledCells(percent: number, cells = BAR_CELLS): number {
  */
 const BAR_CELL = '▆'
 
-/** Columns that hold the cells layout's two blocks side by side, their longest rows included. */
-const SIDE_BY_SIDE_COLUMNS = 128
+/** Columns that hold the cells layout's two blocks side by side, every figure in full. */
+const FULL_COLUMNS = 128
+/** Columns that still hold them once the second block is set closer and the last turn cut short. */
+const SIDE_BY_SIDE_COLUMNS = 104
 
 /** The rows and columns a site gives the cells layout. */
 type Room = { rows: number; columns: number }
@@ -402,6 +404,12 @@ function formatDuration(ms: number): string {
   return `${minutes}m`
 }
 
+/** As `formatDuration`, without the minutes from ten hours up: a projection is no finer. */
+function formatRough(ms: number): string {
+  const hours = Math.round(ms / (60 * MINUTE))
+  return hours >= 10 && hours < 24 ? `${hours}h` : formatDuration(ms)
+}
+
 function levelColor(percent: number): string {
   if (percent >= 80) return 'error'
   if (percent >= 60) return 'warning'
@@ -450,6 +458,8 @@ function meterTree(
 ): RenderElement {
   const { Box, Text, Button } = ui
   const isGraphical = layout === 'graphical'
+  const isSideBySide = room.columns >= SIDE_BY_SIDE_COLUMNS
+  const isTight = !isGraphical && isSideBySide && room.columns < FULL_COLUMNS
   const sep = <Text dimColor> │ </Text>
   const label = (text: string) => <Text dimColor>{text}</Text>
 
@@ -580,8 +590,8 @@ function meterTree(
         <Text color="ide">{formatTokens(totalIn)} in</Text>
         {label(' (')}
         <Text color={hitColor(hit)}>{hit}% cached</Text>
-        {label(', ')}
-        <Text color="autoAccept">{formatTokens(cacheWrite)} written</Text>
+        {isTight ? null : label(', ')}
+        {isTight ? null : <Text color="autoAccept">{formatTokens(cacheWrite)} written</Text>}
         {label(') · ')}
         <Text color="planMode">{formatTokens(output)} out</Text>
       </Box>
@@ -736,9 +746,12 @@ function meterTree(
   // second under the first, where the name column keeps the values in line.
   const names = [...gauges.map(g => g.name), 'cache', 'cost', 'last']
   const nameCells = Math.max(...names.map(n => n.length)) + 2
-  const row = (key: string, name: string, children: RenderChildren) => (
+  const half = Math.ceil(names.length / 2)
+  // With no width to spare, the second column's names take no more than they need.
+  const cellsAt = (index: number) => (isTight && index >= half ? 'cache'.length + 2 : nameCells)
+  const row = (key: string, name: string, children: RenderChildren, cells = nameCells) => (
     <Box key={key}>
-      {label(name.padEnd(nameCells))}
+      {label(name.padEnd(cells))}
       {children}
     </Box>
   )
@@ -757,15 +770,13 @@ function meterTree(
         </Box>,
       ),
     ),
-    row('row-cache', 'cache', cacheValue),
-    row('row-cost', 'cost', costValue),
-    row('row-last', 'last', turnValue ?? label('—')),
+    row('row-cache', 'cache', cacheValue, cellsAt(gauges.length)),
+    row('row-cost', 'cost', costValue, cellsAt(gauges.length + 1)),
+    row('row-last', 'last', turnValue ?? label('—'), cellsAt(gauges.length + 2)),
   ]
-  const half = Math.ceil(rows.length / 2)
   // An empty row between the gauges keeps their bars apart, where the site has
   // the height for it: a taller meter would scroll. The figures beside them
   // follow suit; wrapped under them, they stay close.
-  const isSideBySide = room.columns >= SIDE_BY_SIDE_COLUMNS
   const wrappedRows = isSideBySide ? 0 : rows.length - half
   // The model line, the gauges with the rows between them, what wraps, the alert.
   const gappedRows = 1 + (2 * half - 1) + wrappedRows + (alertLine === null ? 0 : 1)
@@ -777,7 +788,7 @@ function meterTree(
         {sep}
         {mcpLine}
       </Box>
-      <Box flexWrap="wrap" columnGap={4}>
+      <Box flexWrap="wrap" columnGap={isTight ? 3 : 4}>
         <Box key="column-left" flexDirection="column" rowGap={isGapped ? 1 : 0}>{rows.slice(0, half)}</Box>
         <Box key="column-right" flexDirection="column" rowGap={isGapped && isSideBySide ? 1 : 0}>{rows.slice(half)}</Box>
       </Box>

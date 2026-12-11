@@ -322,7 +322,7 @@ test('draws a bar for each rate-limit window with its reset time', async ($, on)
   // The shading turns where an even spend would stand: 2h50m into the 5 hours
   // (short of it, `▒` up to there), 3d20h into the week (past it, `▓` from there).
   expect(text).toContain('session  ███████▒▒▒▒░░░░░░░░░  35%  resets in 2h 10m at ~61%')
-  expect(text).toContain('week     ███████████▓▓▓▓▓▓░░░  85%  resets in 3d 4h, out in ~16h 15m')
+  expect(text).toContain('week     ███████████▓▓▓▓▓▓░░░  85%  resets in 3d 4h, out in ~16h')
   expect(text).toContain('(API est)')
   // Two columns of equal height, no bordered cells: the three gauges, then the cache, the cost and the last turn.
   const rows = ['row-ctx', 'row-limit-five_hour', 'row-limit-seven_day', 'row-cache', 'row-cost', 'row-last']
@@ -393,6 +393,21 @@ test('an empty row keeps the bars apart, where the band has the height', async (
   expect(await gapsIn({ maxRows: 5 })).toEqual([0, 0])
 })
 
+test('in a terminal of medium width the last turn is cut short, so the columns stay side by side', async ($, on) => {
+  await oneTurn($, on)
+  await limitRow($, 'seven_day', 50, 0.95)
+  const textAt = async (bodyColumns: number) => {
+    const ui = await $.ui.mount({ ...BAND, surface: 'terminal', props: { ...BAND.props, bodyColumns } })
+    const text = await textOf(ui)
+    await ui.unmount()
+    return text
+  }
+  expect(await textAt(128)).toContain('last   10k in (90% cached, 0 written) · 500 out')
+  expect(await textAt(110)).toContain('last   10k in (90% cached) · 500 out')
+  // Wrapped under the gauges it has a line of its own.
+  expect(await textAt(100)).toContain('last   10k in (90% cached, 0 written) · 500 out')
+})
+
 test("a limit's color follows where the spend leads, not how full the bar is", async ($, on) => {
   await oneTurn($, on)
   const cases = [
@@ -402,7 +417,7 @@ test("a limit's color follows where the spend leads, not how full the bar is", a
     // Little used, yet three times too fast.
     { used: 45, gone: 0.15, color: 'warning', says: 'out in ~1d 6h' },
     { used: 95, gone: 0.98, color: 'warning', says: 'at ~97%' },
-    { used: 82, gone: 0.5, color: 'error', says: 'out in ~18h 27m' },
+    { used: 82, gone: 0.5, color: 'error', says: 'out in ~18h' },
     { used: 100, gone: 0.5, color: 'error', says: 'limit reached' },
   ]
   for (const { used, gone, color, says } of cases) {
