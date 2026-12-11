@@ -334,26 +334,31 @@ function filledCells(percent: number, cells = BAR_CELLS): number {
   return Math.max(0, Math.min(cells, Math.round((percent / 100) * cells)))
 }
 
-function bar(percent: number, cells = BAR_CELLS): string {
-  const filled = filledCells(percent, cells)
-  return '█'.repeat(filled) + '░'.repeat(cells - filled)
-}
+/**
+ * Three quarters of a row high, so the bars of two rows do not touch. No shade
+ * character is that low (`▒` fills its cell), so a bar's parts differ in color.
+ */
+const BAR_CELL = '▆'
+
+/** A run of the cells bar drawn alike. */
+type BarPart = { key: 'used' | 'past' | 'spare' | 'rest'; cells: number; color: string; isDim: boolean }
 
 /**
- * The cells bar with the pace drawn into it, a shade to each of four states:
- * `█` used, `▓` used past an even spend, `▒` not used though an even spend
- * would have, `░` the rest. The pace is where `█▒` give way to `▓░`, so the
- * bar stays one unbroken strip; level with the pace, it reads as `bar` does.
+ * The cells bar with the pace drawn into it: `used`, in green up to an even
+ * spend where the use runs past it, `past` for that excess in the gauge's own
+ * color, `spare` for what an even spend would have used and was not, `rest`
+ * for the track. With no pace there is neither `past` nor `spare`.
  */
-function paceBar(percent: number, pace: number, cells = BAR_CELLS): string {
-  const filled = filledCells(percent, cells)
-  const even = filledCells(pace, cells)
-  return (
-    '█'.repeat(Math.min(filled, even)) +
-    '▓'.repeat(Math.max(0, filled - even)) +
-    '▒'.repeat(Math.max(0, even - filled)) +
-    '░'.repeat(cells - Math.max(filled, even))
-  )
+function barParts(percent: number, pace: number | null, color: string): BarPart[] {
+  const filled = filledCells(percent)
+  const even = pace === null ? filled : filledCells(pace)
+  const parts: BarPart[] = [
+    { key: 'used', cells: Math.min(filled, even), color: filled > even ? 'success' : color, isDim: false },
+    { key: 'past', cells: Math.max(0, filled - even), color, isDim: false },
+    { key: 'spare', cells: Math.max(0, even - filled), color, isDim: true },
+    { key: 'rest', cells: BAR_CELLS - Math.max(filled, even), color: 'subtle', isDim: false },
+  ]
+  return parts.filter(p => p.cells > 0)
 }
 
 const LIMIT_LABELS: Record<string, string> = {
@@ -736,7 +741,9 @@ function meterTree(
         `row-${g.key}`,
         g.name,
         <Box>
-          <Text color={g.color}>{g.pace === null ? bar(g.percent ?? 0) : paceBar(g.percent ?? 0, g.pace)}</Text>
+          {barParts(g.percent ?? 0, g.pace, g.color).map(p => (
+            <Text key={`${g.key}-${p.key}`} color={p.color} dimColor={p.isDim}>{BAR_CELL.repeat(p.cells)}</Text>
+          ))}
           <Text color={g.color} bold tabular>{figureOf(g.percent).padStart(FIGURE_CELLS)}</Text>
           {g.detail === null ? null : label('  ')}
           {g.detail}

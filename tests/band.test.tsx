@@ -140,8 +140,19 @@ async function step($: Engine, input: { effort?: string; agentId?: string }) {
   return stream.result
 }
 
-const textOf = async (ui: { findAll: (q: { type: string }) => Promise<{ text: string }[]> }) =>
-  (await ui.findAll({ type: 'Text' })).map(t => t.text).join('')
+// The parts of a terminal bar differ in color alone: here each reads as a shade
+// of its own, `█` used, `▓` used past the pace, `▒` spare under it, `░` the rest.
+type Drawn = { text: string; props: Record<string, unknown> }
+const isBarPart = (t: Drawn | undefined) => t?.text.startsWith('▆') === true
+function shadeOf(part: Drawn, before: Drawn | undefined): string {
+  if (part.props.color === 'subtle') return '░'
+  if (part.props.dimColor === true) return '▒'
+  return isBarPart(before) ? '▓' : '█'
+}
+const textOf = async (ui: { findAll: (q: { type: string }) => Promise<Drawn[]> }) =>
+  (await ui.findAll({ type: 'Text' }))
+    .map((t, i, all) => (isBarPart(t) ? shadeOf(t, all[i - 1]).repeat(t.text.length) : t.text))
+    .join('')
 
 test('shows model, context, cost and a hot cache on every surface', async ($, on) => {
   const clock = await oneTurn($, on)
@@ -339,6 +350,21 @@ async function limitRow($: Engine, kind: keyof typeof WINDOW_HOURS, percentUsed:
   await ui.unmount()
   return { text, color: figure?.props.color }
 }
+
+test("a terminal bar's parts are told apart by color, the use past the pace in the gauge's own", async ($, on) => {
+  await oneTurn($, on)
+  const partsOf = async () => {
+    const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+    const parts = (await ui.findAll({ type: 'Text' })).filter(isBarPart)
+    await ui.unmount()
+    // The first two are the context bar's, its used part and its track.
+    return parts.slice(2).map(t => [t.text.length, t.props.color, t.props.dimColor === true])
+  }
+  await limitRow($, 'seven_day', 50, 0.95)
+  expect(await partsOf()).toEqual([[10, 'success', false], [9, 'success', true], [1, 'subtle', false]])
+  await limitRow($, 'seven_day', 85, 0.55)
+  expect(await partsOf()).toEqual([[11, 'success', false], [6, 'error', false], [3, 'subtle', false]])
+})
 
 test("a limit's color follows where the spend leads, not how full the bar is", async ($, on) => {
   await oneTurn($, on)
