@@ -311,10 +311,11 @@ test('draws a bar for each rate-limit window with its reset time', async ($, on)
 
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
   const text = await textOf(ui)
-  // The shading turns where an even spend would stand: 2h50m into the 5 hours
-  // (short of it, `▒` up to there), 3d20h into the week (past it, `▓` from there).
-  expect(text).toContain('session  ███████▒▒▒▒░░░░░░░░░  35%  resets in 2h 10m at ~61%')
-  expect(text).toContain('week     ███████████▓▓▓▓▓▓░░░  85%  resets in 3d 4h, out in ~16h')
+  // The bars show the use alone; the pace is in the forecast after the reset time.
+  expect(text).toContain('session  ███████░░░░░░░░░░░░░  35%  resets in 2h 10m at ~61%')
+  expect(text).toContain('week     █████████████████░░░  85%  resets in 3d 4h, out in ~16h')
+  expect(text).not.toContain('▒')
+  expect(text).not.toContain('▓')
   expect(text).toContain('(API est)')
   // Two columns of equal height, no bordered cells: the three gauges, then the cache, the cost and the last turn.
   const rows = ['row-ctx', 'row-limit-five_hour', 'row-limit-seven_day', 'row-cache', 'row-cost', 'row-last']
@@ -403,7 +404,7 @@ test('a window that reset while the session sat idle drops its old figure', asyn
   expect((await desktop.findAll({ type: 'Svg' })).map(b => b.props.alt)).toEqual(['ctx 21%', 'session, no reading'])
 })
 
-test('a window with no known end or length carries no pace mark', async ($, on) => {
+test('a window with no known end or length carries no forecast', async ($, on) => {
   await oneTurn($, on)
   const at = (ms: number) => new Date(1_000_000 + ms).toISOString()
   await $.session.measure({
@@ -454,9 +455,9 @@ test('the desktop app draws two blocks of rows, the gauges with slim vector bars
   expect(text).toContain('week120%cache● hot 60mcost~$1.23 (API est)mcp○ claude-in-chrome○ Gmail')
 
   const bars = (await ui.findAll({ type: 'Svg' })).map(b => b.props)
-  expect(bars.map(b => b.alt)).toEqual(['ctx 21%', 'session 35%, 57% of the window gone', 'week 120%'])
-  // The pace mark: two pixels at 57% of the 180, on the session's bar alone.
-  expect(bars.map(b => /<rect x="(\d+)" width="2"/.exec(String(b.source))?.[1])).toEqual([undefined, '101', undefined])
+  expect(bars.map(b => b.alt)).toEqual(['ctx 21%', 'session 35%', 'week 120%'])
+  // No pace mark across a bar: the use alone.
+  expect(bars.some(b => String(b.source).includes('<rect x='))).toBe(false)
   const fillOf = (source: unknown) => /.*<rect width="(\d+)" [^>]*fill="(#[0-9a-f]{6})"\/>/.exec(String(source))?.slice(1)
   expect(fillOf(bars[0]?.source)).toEqual(['38', '#4eba65'])
   expect(fillOf(bars[1]?.source)).toEqual(['62', '#4eba65'])

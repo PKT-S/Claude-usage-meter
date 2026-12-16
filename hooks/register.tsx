@@ -281,7 +281,7 @@ const FIGURE_CELLS = 5
 
 /**
  * The graphical bar, in CSS pixels: a slim track with round ends, `inset` from
- * the drawing's top and bottom so that the pace mark stands out past it.
+ * the drawing's top and bottom so that it sits level with the text beside it.
  */
 const SLIM_BAR = { width: 180, height: 8, inset: 3 }
 /**
@@ -303,10 +303,9 @@ const BAR_HEX: Record<string, string> = {
 
 /**
  * A level from 0 to 100 as a slim rounded bar; a level past 0 always shows a
- * dot. `pace`, 0 to 100, adds a mark across the bar: where an even spend
- * would stand.
+ * dot.
  */
-function slimBarSvg(percent: number, color: string, pace: number | null = null): string {
+function slimBarSvg(percent: number, color: string): string {
   const { width, height, inset } = SLIM_BAR
   const total = height + 2 * inset
   const level = Math.max(0, Math.min(100, percent))
@@ -317,12 +316,7 @@ function slimBarSvg(percent: number, color: string, pace: number | null = null):
     filled === 0
       ? ''
       : `<rect width="${filled}" height="${height}" y="${inset}" rx="${r}" fill="${BAR_HEX[color] ?? '#999999'}"/>`
-  // Two pixels wide, kept whole inside the drawing at either end.
-  const mark =
-    pace === null
-      ? ''
-      : `<rect x="${Math.max(0, Math.min(width - 2, Math.round((width * pace) / 100) - 1))}" width="2" height="${total}" rx="1" fill="#9a9a9a"/>`
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${total}" viewBox="0 0 ${width} ${total}">${track}${fill}${mark}</svg>`
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${total}" viewBox="0 0 ${width} ${total}">${track}${fill}</svg>`
 }
 
 /** `35%`, or a dash for a level not known. */
@@ -335,26 +329,18 @@ function filledCells(percent: number, cells = BAR_CELLS): number {
 }
 
 /**
- * The cells bar, the pace drawn into it, a shade to each of four states: `█`
- * used, `▓` used past an even spend, `▒` not used though an even spend would
- * have, `░` the rest. The pace is where `█▒` give way to `▓░`, so the bar stays
- * one unbroken strip; level with the pace, or with none, it is `█░` alone.
+ * The cells bar: `█` for what is used, `░` for the rest. The pace is not drawn
+ * in it: a bar shows the real use alone, and the forecast beside it says where
+ * that use leads.
  *
  * The `█` run comes as a length: it is drawn as underlined inverse spaces, the
  * same block with a hairline of the ground at its foot, which keeps the bars of
- * two rows apart. The shades take no such line: terminals that draw them as
- * patterns draw the underline in the pattern too.
+ * two rows apart. The `░` takes no such line: terminals that draw it as a
+ * pattern draw the underline in the pattern too.
  */
-function barRuns(percent: number, pace: number | null): { solid: number; shaded: string } {
+function barRuns(percent: number): { solid: number; track: string } {
   const filled = filledCells(percent)
-  const even = pace === null ? filled : filledCells(pace)
-  return {
-    solid: Math.min(filled, even),
-    shaded:
-      '▓'.repeat(Math.max(0, filled - even)) +
-      '▒'.repeat(Math.max(0, even - filled)) +
-      '░'.repeat(BAR_CELLS - Math.max(filled, even)),
-  }
+  return { solid: filled, track: '░'.repeat(BAR_CELLS - filled) }
 }
 
 /** Columns that hold the cells layout's two blocks side by side, every figure in full. */
@@ -479,8 +465,6 @@ function meterTree(
     color: string
     percent: number | null
     detail: RenderChildren
-    /** Where an even spend of the window would stand, 0 to 100; null for no mark. */
-    pace: number | null
   }
   const gauges: Gauge[] = []
   if (m.contextWindow === null) {
@@ -490,7 +474,6 @@ function meterTree(
       color: 'inactive',
       percent: null,
       detail: null,
-      pace: null,
     })
   } else if (m.contextPercent === null || m.contextTokens === null) {
     gauges.push({
@@ -499,7 +482,6 @@ function meterTree(
       color: 'success',
       percent: 0,
       detail: <Text color="suggestion">0/{formatTokens(m.contextWindow)}</Text>,
-      pace: null,
     })
   } else {
     const color = levelColor(m.contextPercent)
@@ -514,7 +496,6 @@ function meterTree(
           <Text dimColor>/{formatTokens(m.contextWindow)}</Text>
         </Box>
       ),
-      pace: null,
     })
   }
   for (const l of m.limits) {
@@ -524,11 +505,10 @@ function meterTree(
     // another session can have spent from it.
     if (hasReset(l.resetsAt, t)) {
       const detail = label('has reset, updates on next reply')
-      gauges.push({ key, name, color: 'inactive', percent: null, detail, pace: null })
+      gauges.push({ key, name, color: 'inactive', percent: null, detail })
       continue
     }
-    const pace = pacePercent(l.kind, l.resetsAt, t)
-    const forecast = forecastOf(l.kind, l.percentUsed, pace)
+    const forecast = forecastOf(l.kind, l.percentUsed, pacePercent(l.kind, l.resetsAt, t))
     const detail = limitDetail(l.percentUsed, formatResetIn(l.resetsAt, t), forecast)
     gauges.push({
       key,
@@ -536,7 +516,6 @@ function meterTree(
       color: limitColor(l.percentUsed, forecast),
       percent: l.percentUsed,
       detail: detail === null ? null : label(detail),
-      pace,
     })
   }
 
@@ -665,14 +644,8 @@ function meterTree(
       if (Svg !== undefined) {
         return (
           <Svg
-            source={slimBarSvg(percent, g.color, g.pace)}
-            alt={
-              g.percent === null
-                ? `${g.name}, no reading`
-                : g.pace === null
-                  ? `${g.name} ${Math.round(percent)}%`
-                  : `${g.name} ${Math.round(percent)}%, ${Math.round(g.pace)}% of the window gone`
-            }
+            source={slimBarSvg(percent, g.color)}
+            alt={g.percent === null ? `${g.name}, no reading` : `${g.name} ${Math.round(percent)}%`}
             width={SLIM_BAR.width}
             height={SLIM_BAR.height + 2 * SLIM_BAR.inset}
           />
@@ -749,13 +722,13 @@ function meterTree(
   )
   const rows = [
     ...gauges.map(g => {
-      const runs = barRuns(g.percent ?? 0, g.pace)
+      const runs = barRuns(g.percent ?? 0)
       return row(
         `row-${g.key}`,
         g.name,
         <Box>
           {runs.solid === 0 ? null : <Text color={g.color} inverse underline>{' '.repeat(runs.solid)}</Text>}
-          <Text color={g.color}>{runs.shaded}</Text>
+          <Text color={g.color}>{runs.track}</Text>
           <Text color={g.color} bold tabular>{figureOf(g.percent).padStart(FIGURE_CELLS)}</Text>
           {g.detail === null ? null : label('  ')}
           {g.detail}
