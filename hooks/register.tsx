@@ -22,6 +22,7 @@ const EMPTY: Meter = {
   lastResponseAt: null,
   limits: [],
   lastTurn: null,
+  lastTurnCostUsd: null,
 }
 
 const meter = atom({ plugin: 'usage-meter', key: 'meter' } as const, EMPTY)
@@ -103,9 +104,52 @@ let countingUntil = 0
 
 async function armCountdown($: EngineInterface): Promise<void> {
   const [m, reading] = await Promise.all([read($, meter), read($, cache)])
-  const { expiresAt } = cacheOf(reading, m)
+  const { expiresAt, recacheTokens } = cacheOf(reading, m)
   countingUntil = expiresAt === null ? 0 : expiresAt + EXPIRY_GRACE
+  // Warn of this expiry, unless it was warned of already: a reading that leaves
+  // the expiry where it was arms nothing new. Only of the engine's own reading:
+  // the estimate is a guess, and a warning on a guess can be wrong.
+  const tokens = recacheTokens ?? m.contextTokens ?? 0
+  coolWarning =
+    cacheAlertsOn &&
+    reading !== null &&
+    expiresAt !== null &&
+    expiresAt !== warnedOf &&
+    tokens >= COOL_WARNING_MIN_TOKENS
+      ? { expiresAt, tokens }
+      : null
 }
+
+/** How long before the cache goes cold the warning shows. */
+const COOL_WARNING_LEAD = MINUTE
+/** A cache smaller than this is cheap to write again: no warning. */
+const COOL_WARNING_MIN_TOKENS = 20_000
+
+// The expiry to warn of, and the one last warned of, so that each is told
+// once. Mirrors like `countingUntil`; `session.start` arms them again.
+let coolWarning: { expiresAt: number; tokens: number } | null = null
+let warnedOf: number | null = null
+// The `cacheAlerts` setting, set by `register`.
+let cacheAlertsOn = true
+
+/** The cache goes cold within the lead time, and no turn will read it first: say so, once. */
+async function checkCoolWarning($: EngineInterface, t: number): Promise<void> {
+  const w = coolWarning
+  if (w === null || t < w.expiresAt - COOL_WARNING_LEAD) return
+  coolWarning = null
+  warnedOf = w.expiresAt
+  // Past the expiry already (the session slept), or a turn runs and reads it.
+  if (t >= w.expiresAt || (await read($, working))) return
+  const seconds = Math.max(1, Math.round((w.expiresAt - t) / 1000))
+  $.ui.toast(
+    `Prompt cache goes cold in ${seconds >= 55 ? '1 min' : `${seconds}s`}: the next message would write ${formatTokens(w.tokens)} tokens again`,
+    { timeoutMs: 15_000 },
+  )
+}
+
+// The session's cost when the running main-loop turn began; null before one,
+// and after a reload in the middle of a turn.
+let turnStartCost: number | null = null
 
 const TTL_MS: Record<CacheReading['ttl'], number> = { '5m': 5 * MINUTE, '1h': 60 * MINUTE }
 
@@ -395,6 +439,13 @@ function levelColor(percent: number): string {
   return 'success'
 }
 
+/** One turn's cost: a plain figure until it is a dear one. */
+function turnCostColor(usd: number): string {
+  if (usd >= 2) return 'error'
+  if (usd >= 0.5) return 'warning'
+  return 'suggestion'
+}
+
 function costColor(usd: number): string {
   if (usd >= 5) return 'error'
   if (usd >= 1) return 'warning'
@@ -540,14 +591,22 @@ function meterTree(
       </Box>
     )
   }
-  // Estimated API cost
+  // Estimated API cost, and what the last turn added to it
+  const notes = m.isSubscription ? ['API est'] : []
+  const turnCost = m.lastTurnCostUsd
   const costValue =
     m.costUsd === null ? (
       label('—')
     ) : (
       <Box>
         <Text color={costColor(m.costUsd)} bold>~${m.costUsd.toFixed(2)}</Text>
-        {m.isSubscription ? label(' (API est)') : null}
+        {turnCost === null && notes.length === 0 ? null : label(' (')}
+        {turnCost === null ? null : (
+          <Text color={turnCostColor(turnCost)}>{turnCost < 0.005 ? '+<$0.01' : `+$${turnCost.toFixed(2)}`}</Text>
+        )}
+        {turnCost === null ? null : label(' last')}
+        {notes.length === 0 ? null : label(`${turnCost === null ? '' : ', '}${notes.join(', ')}`)}
+        {turnCost === null && notes.length === 0 ? null : label(')')}
       </Box>
     )
   // Last turn's tokens
@@ -757,6 +816,7 @@ function meterTree(
 
 export const register: Register = (on, options) => {
   const alertsOn = options.contextAlerts !== false
+  cacheAlertsOn = options.cacheAlerts !== false
 
   on('session.start', async ($, e, next) => {
     const [usage, model] = await Promise.all([$.session.usage(), $.session.model()])
@@ -794,6 +854,9 @@ export const register: Register = (on, options) => {
       ticks += 1
       const isCounting = countingUntil > 0
       const reckoned = readAt + ticks * 1000
+      if (coolWarning !== null && reckoned >= coolWarning.expiresAt - COOL_WARNING_LEAD) {
+        await checkCoolWarning($, await $.clock.now())
+      }
       const isDue =
         isCounting &&
         (showsSeconds || countingUntil - EXPIRY_GRACE - reckoned < MINUTE || minuteOf(reckoned) !== shownMinute)
@@ -839,7 +902,10 @@ export const register: Register = (on, options) => {
   // Only the main loop's turn: a subagent's would otherwise leave `working` set
   // when it starts after the main turn completed.
   on('turn.start', async ($, e, next) => {
-    if (e.agentId === undefined) await update($, working, () => true)
+    if (e.agentId === undefined) {
+      await update($, working, () => true)
+      turnStartCost = (await $.session.usage()).cost?.usd ?? null
+    }
     return next(e)
   })
 
@@ -847,11 +913,17 @@ export const register: Register = (on, options) => {
     if (e.agentId !== undefined) return next(e)
     await update($, working, () => false)
 
-    const [t, model, { promptCache }] = await Promise.all([$.clock.now(), $.session.model(), $.session.usage()])
+    const [t, model, { promptCache, cost }] = await Promise.all([$.clock.now(), $.session.model(), $.session.usage()])
     if (promptCache !== undefined) await update($, cache, () => cacheReadingFrom(promptCache))
+    // The total's growth over the turn: its subagents' and mods' requests count
+    // in it too. A total that fell (a /clear in between) tells nothing.
+    const spent = cost === undefined || turnStartCost === null ? null : cost.usd - turnStartCost
+    turnStartCost = null
     await update($, meter, m => ({
       ...m,
       model,
+      costUsd: cost?.usd ?? m.costUsd,
+      lastTurnCostUsd: spent === null || spent < 0 ? m.lastTurnCostUsd : spent,
       lastResponseAt: e.usage ? t : m.lastResponseAt,
       lastTurn: e.usage
         ? {
@@ -905,6 +977,7 @@ export const register: Register = (on, options) => {
         ...m,
         lastResponseAt: null,
         lastTurn: null,
+        lastTurnCostUsd: null,
         contextTokens: null,
         contextPercent: null,
       }))
@@ -913,6 +986,8 @@ export const register: Register = (on, options) => {
       await update($, working, () => false)
       await update($, alert, () => NO_ALERT)
       countingUntil = 0
+      coolWarning = null
+      turnStartCost = null
     }
     return next(e)
   })

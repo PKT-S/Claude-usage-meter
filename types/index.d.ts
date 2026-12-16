@@ -16,6 +16,8 @@ export type Meter = {
     cacheWrite: number
     output: number
   } | null
+  /** What the last main-loop turn added to `costUsd`, its subagents' requests included; null where not known. */
+  lastTurnCostUsd: number | null
 }
 
 /** The main conversation's prompt cache, as the engine last reported it. */

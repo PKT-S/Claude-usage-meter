@@ -39,6 +39,8 @@ const engine = {
   compactions: 0,
   // What `$.session.usage()` says of the prompt cache; undefined, as a build that reports none.
   promptCache: undefined as SessionPromptCache | undefined,
+  // The session's cost total as `$.session.usage()` reads it.
+  costUsd: 1.234,
 }
 
 // Stands in for the engine: a session on Opus 5.5 with a 200k window, then one turn.
@@ -63,12 +65,13 @@ async function oneTurn($: Engine, on: On, below?: string, setup?: (on: On) => vo
   })
   on('session.model', async () => ({ value: 'Opus 5.5' }))
   engine.promptCache = undefined
+  engine.costUsd = 1.234
   on('session.usage', async () => ({
     value: {
       startedAt: 0,
       context: { window: 200_000 },
       rateLimits: [],
-      cost: { usd: 0 },
+      cost: { usd: engine.costUsd },
       ...(engine.promptCache === undefined ? {} : { promptCache: engine.promptCache }),
     },
   }))
@@ -247,6 +250,113 @@ test("a turn's end and a session's start read the cache without waiting for a me
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
   expect(await textOf(ui)).toContain('cache  ❄ cold · 90k to recache')
+})
+
+// A main-loop turn from start to end, the session's cost total moving from `before` to `after`.
+async function costedTurn($: Engine, before: number, after: number, turnId: string) {
+  engine.costUsd = before
+  await $.turn.start({ text: 'go', turnId })
+  engine.costUsd = after
+  await $.turn.complete({ reason: 'answer', answer: 'done', durationMs: 1, isAborted: false, turnId })
+}
+
+// The cost row's figures and the color of the turn's share.
+async function costRow($: Engine, surface: 'terminal' | 'desktop' = 'terminal') {
+  const ui = await $.ui.mount({ ...BAND, surface })
+  const text = await textOf(ui)
+  const share = (await ui.findAll({ type: 'Text' })).find(t => t.text.startsWith('+'))
+  await ui.unmount()
+  return { text, color: share?.props.color }
+}
+
+test("the cost row says what the last turn added, its subagents' share in it", async ($, on) => {
+  await oneTurn($, on)
+  // Before a turn with a start and an end, the total alone.
+  let row = await costRow($)
+  expect(row.text).toContain('cost   ~$1.23')
+  expect(row.text).not.toContain('last)')
+
+  await costedTurn($, 1.234, 1.664, 't2')
+  row = await costRow($)
+  expect(row.text).toContain('cost   ~$1.66 (+$0.43 last)')
+  expect(row.color).toBe('suggestion')
+  // Under half a cent, a figure that does not round to nothing.
+  await costedTurn($, 1.664, 1.6643, 't2b')
+  expect((await costRow($)).text).toContain('~$1.66 (+<$0.01 last)')
+
+  await costedTurn($, 1.664, 2.364, 't3')
+  expect((await costRow($)).color).toBe('warning')
+  await costedTurn($, 2.364, 4.864, 't4')
+  row = await costRow($, 'desktop')
+  expect(row.text).toContain('cost~$4.86 (+$2.50 last)')
+  expect(row.color).toBe('error')
+})
+
+test("on a subscription the turn's share comes with the API estimate note", async ($, on) => {
+  await oneTurn($, on)
+  await $.session.measure({
+    context: { tokens: 42_000, window: 200_000, percent: 21 },
+    rateLimits: [{ kind: 'five_hour', percentUsed: 10, resetsAt: new Date(1_000_000 + 3_600_000).toISOString() }],
+    changed: ['rateLimits'],
+  })
+  await costedTurn($, 1.234, 1.334, 't2')
+  expect((await costRow($)).text).toContain('~$1.33 (+$0.10 last, API est)')
+})
+
+test('a turn across a /clear, or with no total to read, adds nothing', async ($, on) => {
+  await oneTurn($, on)
+  await costedTurn($, 5, 0.2, 't2')
+  expect((await costRow($)).text).not.toContain('last)')
+
+  await $.session.end({ sessionId: 's', reason: 'clear' } as never)
+  await costedTurn($, 0.2, 0.3, 't3')
+  expect((await costRow($)).text).toContain('(+$0.10 last)')
+  await $.session.end({ sessionId: 's', reason: 'clear' } as never)
+  expect((await costRow($)).text).not.toContain('last)')
+})
+
+const COOL_TOAST = 'Prompt cache goes cold in 1 min: the next message would write 182k tokens again'
+
+test('a minute before a large cache goes cold, a toast says so, once', async ($, on) => {
+  const clock = await oneTurn($, on)
+  const reading = { isWarm: true, ttl: '1h', recacheTokens: 182_400 } as const
+  await measureCache($, { ...reading, expiresAt: 1_000_000 + 90_000 })
+  await clock.advance(29_000)
+  expect(engine.toasts).toEqual([])
+  await clock.advance(2000)
+  expect(engine.toasts).toEqual([COOL_TOAST])
+  // The same expiry read again, and the expiry itself: nothing more.
+  await measureCache($, { ...reading, expiresAt: 1_000_000 + 90_000 })
+  await clock.advance(70_000)
+  expect(engine.toasts).toEqual([COOL_TOAST])
+
+  // A new request moves the expiry: that one is told of too.
+  await measureCache($, { ...reading, expiresAt: 1_000_000 + 101_000 + 61_000 })
+  await clock.advance(2000)
+  expect(engine.toasts).toEqual([COOL_TOAST, COOL_TOAST])
+})
+
+test('no cool warning for a small cache, a running turn, or the estimate', async ($, on) => {
+  const clock = await oneTurn($, on)
+  // The estimate alone (no reading from the engine): 5 minutes, 42k in the window.
+  await clock.advance(4.5 * 60_000)
+  expect(engine.toasts).toEqual([])
+
+  await measureCache($, { isWarm: true, ttl: '1h', recacheTokens: 12_000, expiresAt: 1_270_000 + 61_000 })
+  await clock.advance(3000)
+  expect(engine.toasts).toEqual([])
+
+  await measureCache($, { isWarm: true, ttl: '1h', recacheTokens: 182_400, expiresAt: 1_273_000 + 70_000 })
+  await $.turn.start({ text: 'go', turnId: 't2' })
+  await clock.advance(12_000)
+  expect(engine.toasts).toEqual([])
+})
+
+test('cacheAlerts off: no cool warning', { options: { cacheAlerts: false } }, async ($, on) => {
+  const clock = await oneTurn($, on)
+  await measureCache($, { isWarm: true, ttl: '1h', recacheTokens: 182_400, expiresAt: 1_000_000 + 61_000 })
+  await clock.advance(3000)
+  expect(engine.toasts).toEqual([])
 })
 
 test('stays up while a survey holds the band, the survey beneath it', async ($, on) => {

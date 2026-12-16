@@ -1,7 +1,7 @@
 {
   "name": "usage-meter",
-  "version": "0.7.0",
-  "description": "A live band above the prompt: model and effort, context window with compaction alerts, prompt-cache temperature, estimated API cost, last-turn tokens and MCP servers in use.",
+  "version": "0.8.0",
+  "description": "A live band above the prompt: model and effort, context window with compaction alerts, prompt-cache temperature with a warning before it goes cold, estimated API cost and each turn's share, last-turn tokens and MCP servers in use.",
   "author": {
     "name": "BastianEG34"
   },
@@ -11,6 +11,12 @@
       "type": "boolean",
       "title": "Context alerts",
       "description": "Toast when the context window crosses 25, 50, 75 and 100%, and offer to /compact from the meter.",
+      "default": true
+    },
+    "cacheAlerts": {
+      "type": "boolean",
+      "title": "Cache alerts",
+      "description": "Toast a minute before a prompt cache of 20k tokens or more goes cold, so the next message does not write it all again.",
       "default": true
     }
   }

@@ -7,8 +7,8 @@ A Claude Code mod that keeps a live band above the prompt:
 - **Model**: the session's model, as `/model` shows it.
 - **Effort**: the reasoning effort (`/effort`) the last request ran at; it appears after the first reply and follows changes on the next one.
 - **Context**: window fill; the bar goes yellow at 60% and red at 80%. When the fill crosses 25, 50, 75 or 100% the meter toasts once and shows a `⚠ context 52% · compact now? [ Compact ] [ Later ]` row: Compact runs the same compaction `/compact` does (between turns; while a turn runs it says so and offers again), Later hides the row until the next threshold. The thresholds re-arm once the fill drops, so a compaction or `/clear` starts them over. Click a button, or focus the band (`ctrl+x tab`) and press its hotkey, `c` or `l`.
-- **Cache**: time left before the prompt cache expires, as Claude Code reports it — `● hot`, `◐ warm` (past half its lifetime), `❄ cold · 182k to recache` (the tokens the next message writes to the cache again); `● live` while a turn runs. The terminal counts it down by the second; the other surfaces by the minute (`59m`) until the last one, so they redraw once a minute.
-- **Cost**: the session total `/cost` reports. On a subscription it is labelled `(API est)`: what it would cost at API prices.
+- **Cache**: time left before the prompt cache expires, as Claude Code reports it — `● hot`, `◐ warm` (past half its lifetime), `❄ cold · 182k to recache` (the tokens the next message writes to the cache again); `● live` while a turn runs. The terminal counts it down by the second; the other surfaces by the minute (`59m`) until the last one, so they redraw once a minute. A minute before a cache of 20k tokens or more goes cold, with no turn running, a toast says so: `Prompt cache goes cold in 1 min: the next message would write 182k tokens again`.
+- **Cost**: the session total `/cost` reports, and what the last turn added to it: `~$12.40 (+$0.42 last)`, its subagents' requests included. The turn's share turns yellow from $0.50 and red from $2. On a subscription it is labelled `API est`: what it would cost at API prices.
 - **Last turn**: input tokens, share served from cache, tokens written to cache, output tokens.
 - **Usage limits**: a bar per rate-limit window the account reports — the 5-hour `session`, the `week`, a gateway's `spend` limit — with when it resets. Once a tenth of the `session` or `week` window has gone, the meter projects the spend so far: `resets in 2h 10m at ~61%` is where the limit will stand at the reset, `resets in 3d 4h, out in ~16h` is how soon it runs out. The color follows that forecast: green while the limit lasts, yellow when it would end at 90% or more, red when it runs out before the reset and 80% is already used. Without a forecast it is yellow at 60% and red at 80%. A window that reset since the last reply shows `—` until the next one brings a new figure. The bars show the real use alone; the forecast is what says how it compares with the time gone.
 - **MCP**: connected servers. `●` with a call count for those used this session, `○` for idle ones: named while there are six or fewer, counted (`○ 21 idle`) past that. A connector named by an id shows its first group (`08a16da6…`). `/mcp`, or the desktop app's Connectors panel, has the full list.
@@ -53,6 +53,11 @@ Set with `/plugin configure usage-meter@usage-meter`, in a terminal session.
 | --- | --- |
 | `true` (default) | toast at 25/50/75/100% context fill and offer to compact from the meter |
 | `false` | the context bar alone |
+
+| `cacheAlerts` | |
+| --- | --- |
+| `true` (default) | toast a minute before a prompt cache of 20k tokens or more goes cold |
+| `false` | the countdown alone |
 
 ## Develop
 
