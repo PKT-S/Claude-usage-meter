@@ -488,6 +488,26 @@ test("a limit's color follows where the spend leads, not how full the bar is", a
   }
 })
 
+test('the session stays green under 50%, however fast it is spent', async ($, on) => {
+  await oneTurn($, on)
+  // A third of the window gone and 35% spent: out before the reset, yet green.
+  let row = await limitRow($, 'five_hour', 35, 0.3)
+  expect(row.text).toContain('out in ~')
+  expect(row.color).toBe('success')
+  row = await limitRow($, 'five_hour', 49, 0.3)
+  expect(row.color).toBe('success')
+  // From 50% the forecast sets it again.
+  row = await limitRow($, 'five_hour', 50, 0.3)
+  expect(row.color).toBe('warning')
+  row = await limitRow($, 'five_hour', 50, 0.9)
+  expect(row.color).toBe('success')
+  // With no forecast yet, yellow from 50%, red from 80%.
+  expect((await limitRow($, 'five_hour', 50, 0.05)).color).toBe('warning')
+  expect((await limitRow($, 'five_hour', 80, 0.05)).color).toBe('error')
+  // The week keeps its own rule: 35% a tenth of the way in is yellow.
+  expect((await limitRow($, 'seven_day', 35, 0.1)).color).not.toBe('success')
+})
+
 test('too early in a window there is no forecast, and the level sets the color', async ($, on) => {
   await oneTurn($, on)
   let row = await limitRow($, 'five_hour', 9, 0.05)

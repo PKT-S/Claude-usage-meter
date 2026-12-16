@@ -300,9 +300,16 @@ function forecastOf(kind: string, percent: number, pace: number | null): Forecas
  * A limit's color says whether it will last, not how full it is: 85% with the
  * reset near is fine, 40% a tenth of the way in is not. Without a forecast the
  * level is all there is to go by.
+ *
+ * Under a window's floor the limit stays green whatever the pace: a third of
+ * the 5 hours spent is no cause for alarm yet.
  */
-function limitColor(percent: number, forecast: Forecast | null): string {
-  if (forecast === null) return levelColor(percent)
+const WARNING_FLOOR: Record<string, number> = { five_hour: 50 }
+
+function limitColor(kind: string, percent: number, forecast: Forecast | null): string {
+  const floor = WARNING_FLOOR[kind]
+  if (floor !== undefined && percent < floor) return 'success'
+  if (forecast === null) return floor !== undefined && percent < 80 ? 'warning' : levelColor(percent)
   if (percent >= 100 || (percent >= 80 && forecast.atReset > 100)) return 'error'
   return forecast.atReset >= 90 ? 'warning' : 'success'
 }
@@ -564,7 +571,7 @@ function meterTree(
     gauges.push({
       key,
       name,
-      color: limitColor(l.percentUsed, forecast),
+      color: limitColor(l.kind, l.percentUsed, forecast),
       percent: l.percentUsed,
       detail: detail === null ? null : label(detail),
     })
